@@ -139,8 +139,8 @@ impl Profile {
             .write(true)
             .open(self.dir().join(".lock"))
             .map_err(|e| e.to_string())?;
-        match f.try_lock() {
-            Ok(()) => {
+        match crate::flock::try_exclusive(&f) {
+            Ok(true) => {
                 // PID владельца — чтобы лаунчер мог вывести окно на передний план.
                 use std::io::Write;
                 let mut f = f;
@@ -149,10 +149,8 @@ impl Profile {
                 let _ = f.flush();
                 Ok(ProfileLock(f))
             }
-            Err(fs::TryLockError::WouldBlock) => {
-                Err(format!("профиль «{}» уже открыт в другом окне", self.name))
-            }
-            Err(fs::TryLockError::Error(e)) => Err(e.to_string()),
+            Ok(false) => Err(format!("профиль «{}» уже открыт в другом окне", self.name)),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -163,7 +161,7 @@ impl Profile {
         else {
             return false;
         };
-        matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock))
+        matches!(crate::flock::try_exclusive(&f), Ok(false))
     }
 
     /// PID процесса, в котором профиль открыт.
@@ -293,12 +291,14 @@ mod tests {
         let proxy = ProxySettings { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port: 1080, ..Default::default() };
         let p = Profile::create("usa", proxy, None).unwrap();
         assert!(Profile::create("usa", p.proxy.clone(), None).is_err(), "дубликат имени");
-        assert!(!Profile::is_running("usa"));
-        let lock = p.lock().unwrap();
+        use crate::flock::eventually;
+        assert!(eventually(|| !Profile::is_running("usa")));
+        let mut lock = None;
+        assert!(eventually(|| { lock = p.lock().ok(); lock.is_some() }));
         assert!(Profile::is_running("usa"));
         assert!(p.lock().is_err(), "второй захват должен падать");
         drop(lock);
-        assert!(!Profile::is_running("usa"));
+        assert!(eventually(|| !Profile::is_running("usa")), "после закрытия профиль свободен");
         assert_eq!(Profile::list().len(), 1);
         p.delete_files().unwrap();
         assert!(Profile::list().is_empty());

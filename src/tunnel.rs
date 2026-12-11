@@ -210,9 +210,9 @@ fn open_rw(path: &Path) -> Result<File, String> {
 fn with_tunnel_lock<T>(id: &str, f: impl FnOnce() -> T) -> Result<T, String> {
     fs::create_dir_all(tunnels_dir()).map_err(|e| e.to_string())?;
     let lock = open_rw(&tunnels_dir().join(format!("{id}.lock")))?;
-    lock.lock().map_err(|e| e.to_string())?;
+    crate::flock::exclusive(&lock).map_err(|e| e.to_string())?;
     let r = f();
-    let _ = lock.unlock();
+    let _ = crate::flock::unlock(&lock);
     Ok(r)
 }
 
@@ -293,7 +293,7 @@ impl Tunnel {
             // Отмечаемся как пользователь туннеля — под той же блокировкой, чтобы
             // закрывающееся окно не погасило только что переиспользованный ssh.
             // Общая блокировка файла снимется ОС и при падении процесса.
-            users.lock_shared().map_err(|e| e.to_string())
+            crate::flock::shared(&users).map_err(|e| e.to_string())
         })??;
         t.users = Some(users);
         Ok(t)
@@ -402,13 +402,13 @@ impl Tunnel {
         let Some(users) = self.users.take() else { return };
         let id = self.id.clone();
         let _ = with_tunnel_lock(&id, || {
-            let _ = users.unlock();
-            if users.try_lock().is_ok() {
+            let _ = crate::flock::unlock(&users);
+            if crate::flock::try_exclusive(&users).unwrap_or(false) {
                 if let Some(s) = read_state(&id) {
                     kill_ssh(s.pid);
                 }
                 let _ = fs::remove_file(tunnels_dir().join(format!("{id}.json")));
-                let _ = users.unlock();
+                let _ = crate::flock::unlock(&users);
             }
         });
         if let Some(mut c) = self.child.take() {
@@ -434,12 +434,12 @@ pub fn cleanup_orphans() {
         let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
         let _ = with_tunnel_lock(&id, || {
             let Ok(users) = open_rw(&tunnels_dir().join(format!("{id}.users"))) else { return };
-            if users.try_lock().is_ok() {
+            if crate::flock::try_exclusive(&users).unwrap_or(false) {
                 if let Some(s) = read_state(&id) {
                     kill_ssh(s.pid);
                 }
                 let _ = fs::remove_file(&path);
-                let _ = users.unlock();
+                let _ = crate::flock::unlock(&users);
             }
         });
     }

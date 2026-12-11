@@ -10,6 +10,7 @@
 
 mod browser;
 mod chrome;
+mod flock;
 mod geoip;
 mod macos;
 mod identity;
