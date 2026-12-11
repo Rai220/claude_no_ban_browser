@@ -1,0 +1,22 @@
+[package]
+name = "minibrowser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+keyring = "4.2.0"
+libc = "0.2.191"
+muda = "0.22.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tao = "0.38.0"
+ureq = { version = "3.6.0", features = ["socks-proxy", "json"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
+wry = { version = "0.58.2", features = ["mac-proxy"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSImage", "NSResponder", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }

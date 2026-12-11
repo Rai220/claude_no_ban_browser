@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; --bg:#f5f5f7; --card:#fff; --fg:#1d1d1f; --mut:#6e6e73; --line:#d9d9de; --acc:#0a66d8; --ok:#1f8a3b; --bad:#c62828; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1e1e20; --card:#2a2a2d; --fg:#f2f2f2; --mut:#a0a0a5; --line:#3d3d42; --acc:#4c9bff; --ok:#4cc36a; --bad:#ff6b6b; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px -apple-system, system-ui, sans-serif; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:22px 28px 10px; }
+  h1 { font-size:22px; margin:0; }
+  main { padding:8px 28px 28px; display:flex; flex-direction:column; gap:10px; }
+  button { font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:7px; padding:6px 12px; cursor:pointer; }
+  button:hover:not(:disabled) { background:rgba(127,127,127,.12); }
+  button:disabled { opacity:.45; cursor:default; }
+  button.pri { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button.pri:hover:not(:disabled) { filter:brightness(1.08); background:var(--acc); }
+  button.danger { color:var(--bad); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; display:flex; align-items:center; gap:14px; }
+  .card .info { flex:1; min-width:0; }
+  .name { font-weight:600; font-size:15px; display:flex; align-items:center; gap:8px; }
+  .sub { color:var(--mut); font-size:12.5px; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pill { font-size:11px; font-weight:500; padding:1px 7px; border-radius:10px; border:1px solid currentColor; }
+  .pill.run { color:var(--ok); } .pill.err { color:var(--bad); }
+  .flag { font-size:12px; color:var(--mut); font-weight:500; }
+  .emoji { font-size:20px; line-height:1; }
+  .acts { display:flex; gap:6px; flex:none; }
+  .empty { color:var(--mut); text-align:center; padding:60px 20px; line-height:1.6; }
+  .err { color:var(--bad); }
+  .okc { color:var(--ok); }
+  #overlay { position:fixed; inset:0; background:rgba(0,0,0,.35); display:flex; align-items:center; justify-content:center; }
+  .dlg { background:var(--card); border-radius:12px; padding:20px 22px; width:min(520px, 92vw); box-shadow:0 10px 40px rgba(0,0,0,.3); }
+  .dlg h2 { margin:0 0 14px; font-size:17px; }
+  .grid { display:grid; grid-template-columns:110px 1fr; gap:10px 12px; align-items:center; }
+  .grid label { color:var(--mut); }
+  .row { display:flex; gap:6px; }
+  input, select { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:6px 9px; min-width:0; }
+  input[readonly] { opacity:.6; }
+  .footer { display:flex; justify-content:space-between; align-items:center; margin-top:16px; gap:10px; }
+  #checkMsg { font-size:12.5px; margin-top:10px; min-height:1.2em; }
+  #toast { position:fixed; left:50%; bottom:18px; transform:translateX(-50%); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 14px; box-shadow:0 4px 18px rgba(0,0,0,.2); }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Профили</h1>
+  <button class="pri" id="add">+ Новый профиль</button>
+</header>
+<main id="list"></main>
+
+<div id="overlay" class="hidden">
+  <div class="dlg">
+    <h2 id="formTitle"></h2>
+    <div class="grid">
+      <label>Название</label><input id="fName" placeholder="латиница, напр. usa" spellcheck="false">
+      <label>Подключение</label>
+      <select id="fKind">
+        <option value="ssh">SSH-сервер (браузер сам поднимет туннель)</option>
+        <option value="socks5">SOCKS5-прокси</option>
+        <option value="http">HTTP-прокси</option>
+      </select>
+      <label id="lHost">Сервер</label>
+      <div class="row">
+        <input id="fHost" placeholder="IP или Host из ~/.ssh/config" style="flex:1" spellcheck="false">
+        <input id="fPort" placeholder="порт" size="7">
+      </div>
+      <label class="ssh"></label><div class="ssh sub" id="resolveMsg"></div>
+      <label class="ssh">Пользователь</label><input class="ssh" id="fUser" placeholder="авто: из ~/.ssh/config или root" spellcheck="false">
+      <label class="ssh">Ключ</label><input class="ssh" id="fKey" placeholder="авто: из ~/.ssh/config, ssh-agent, ~/.ssh/id_*" spellcheck="false">
+      <label class="ssh">В обход VPN</label>
+      <div class="row ssh" style="align-items:center">
+        <label><input type="checkbox" id="fBypass"> соединяться с сервером через интерфейс</label>
+        <input id="fIface" value="en0" size="6" spellcheck="false">
+      </div>
+      <label>Страна</label><select id="fCountry"></select>
+    </div>
+    <div class="sub" style="margin-top:8px">Страна задаёт язык, часовой пояс и геопозицию для сайтов. При запуске профиль проверяет, что внешний IP прокси находится в этой стране.</div>
+    <div id="checkMsg"></div>
+    <div class="footer">
+      <button id="fCheck">Проверить подключение</button>
+      <div class="row"><button id="fCancel">Отмена</button><button class="pri" id="fSave">Сохранить</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, ""); else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+}
+
+let PRESETS = [];
+let lastJson = "";
+let confirmDelete = null;   // имя профиля, для которого показан запрос подтверждения
+let form = null;            // { mode, profile }
+let checkToken = 0;
+
+function card(p) {
+  const status = p.running ? el("span", { class: "pill run" }, "открыт")
+    : p.error ? el("span", { class: "pill err" }, "нужна настройка") : null;
+  const sub1 = p.broken ? p.error : (p.proxy_text || "");
+  const sub2 = p.broken ? null : (p.error ? p.error : (p.identity_text || "без подмены страны"));
+  let acts;
+  if (confirmDelete === p.name) {
+    acts = [el("span", { class: "err" }, "Удалить вместе с cookies и паролями?"),
+      el("button", { class: "danger", onclick: () => { confirmDelete = null; send({ cmd: "delete", name: p.name }); } }, "Удалить"),
+      el("button", { onclick: () => { confirmDelete = null; redraw(); } }, "Нет")];
+  } else {
+    acts = [
+      el("button", { class: "pri", disabled: !!p.error && !p.running, title: p.running ? "Показать открытое окно" : "",
+        onclick: () => send({ cmd: "open", name: p.name }) }, "Открыть"),
+      el("button", { disabled: p.broken, onclick: () => openForm("edit", p) }, "Изменить"),
+      el("button", { class: "danger", disabled: p.running, onclick: () => { confirmDelete = p.name; redraw(); } }, "Удалить"),
+    ];
+  }
+  return el("div", { class: "card", ondblclick: () => (p.running || !p.error) && send({ cmd: "open", name: p.name }) },
+    el("div", { class: "info" },
+      el("div", { class: "name" }, p.flag ? el("span", { class: "emoji" }, p.flag) : null, p.name,
+        p.country ? el("span", { class: "flag" }, p.country) : null, status),
+      el("div", { class: "sub" }, sub1),
+      sub2 ? el("div", { class: "sub" + (p.error && !p.broken ? " err" : "") }, sub2) : null),
+    el("div", { class: "acts" }, ...acts));
+}
+
+let profiles = [];
+function redraw() {
+  const list = $("list");
+  if (!profiles.length) {
+    list.replaceChildren(el("div", { class: "empty" }, "Профилей пока нет.", el("br"),
+      "Создайте первый — понадобится адрес прокси (SOCKS5 или HTTP)."));
+  } else {
+    list.replaceChildren(...profiles.map(card));
+  }
+}
+
+const flagOf = (cc) => /^[A-Za-z]{2}$/.test(cc || "") ? String.fromCodePoint(...[...cc.toUpperCase()].map((c) => 0x1F1E6 + c.charCodeAt(0) - 65)) : "";
+
+function presetOptions(sel, current) {
+  sel.replaceChildren();
+  if (current !== undefined) sel.append(el("option", { value: "keep" }, current ? `Оставить текущие (${flagOf(current)} ${current})` : "Оставить как есть (без подмены)"));
+  sel.append(el("option", { value: "none" }, "Без подмены (реальные язык и пояс системы)"));
+  PRESETS.forEach((p, i) => sel.append(el("option", { value: i }, p.name)));
+}
+
+function syncKind() {
+  const ssh = $("fKind").value === "ssh";
+  for (const e of document.querySelectorAll(".ssh")) e.classList.toggle("hidden", !ssh);
+  $("lHost").textContent = ssh ? "Сервер" : "Прокси";
+  $("fHost").placeholder = ssh ? "IP или Host из ~/.ssh/config" : "хост";
+  $("fPort").placeholder = ssh ? "порт: авто" : "порт";
+  $("fIface").disabled = !$("fBypass").checked;
+  scheduleResolve();
+}
+let resolveToken = 0, resolveTimer = null;
+function scheduleResolve() {
+  clearTimeout(resolveTimer);
+  if ($("fKind").value !== "ssh") return;
+  resolveTimer = setTimeout(() => {
+    const f = readForm();
+    if (!f.proxy.host) { $("resolveMsg").textContent = ""; return; }
+    send({ cmd: "resolve", token: ++resolveToken, proxy: f.proxy });
+  }, 350);
+}
+
+function openForm(mode, p) {
+  form = { mode, profile: p };
+  $("formTitle").textContent = mode === "create" ? "Новый профиль" : `Профиль «${p.name}»`;
+  $("fName").value = p ? p.name : ""; $("fName").readOnly = mode !== "create";
+  const px = (p && p.proxy) || {};
+  $("fKind").value = (px.kind && px.kind !== "none" && px.kind) || "ssh";
+  $("fHost").value = px.host || "";
+  $("fPort").value = px.port || "";
+  $("fUser").value = px.user || "";
+  $("fKey").value = px.key || "";
+  $("fBypass").checked = !!px.interface;
+  $("fIface").value = px.interface || "en0";
+  $("resolveMsg").textContent = "";
+  syncKind();
+  presetOptions($("fCountry"), mode === "edit" ? (p.country || "") : undefined);
+  if (mode === "create") $("fCountry").value = "0";
+  setCheck("", null);
+  $("overlay").classList.remove("hidden");
+  (mode === "create" ? $("fName") : $("fHost")).focus();
+}
+
+function readForm() {
+  const sel = $("fCountry").value;
+  const identity = sel === "keep" ? "keep" : sel === "none" ? null : PRESETS[+sel].identity;
+  return {
+    name: $("fName").value.trim(),
+    proxy: readProxy(),
+    identity,
+    country: identity === "keep" ? (form.profile && form.profile.country) : identity && identity.country,
+  };
+}
+
+function readProxy() {
+  const kind = $("fKind").value, ssh = kind === "ssh";
+  const opt = (id) => { const v = $(id).value.trim(); return ssh && v ? v : null; };
+  return {
+    kind, host: $("fHost").value.trim(), port: parseInt($("fPort").value, 10) || 0,
+    user: opt("fUser"), key: opt("fKey"),
+    interface: ssh && $("fBypass").checked ? ($("fIface").value.trim() || "en0") : null,
+  };
+}
+function proxyMissing(p) {
+  if (!p.host) return p.kind === "ssh" ? "Укажите SSH-сервер (IP или Host)" : "Укажите хост прокси";
+  if (p.kind !== "ssh" && !p.port) return "Укажите порт прокси";
+  return null;
+}
+
+function setCheck(text, ok) {
+  $("checkMsg").textContent = text;
+  $("checkMsg").className = ok === true ? "okc" : ok === false ? "err" : "sub";
+}
+
+window.ui = {
+  setPresets(p) { PRESETS = p; },
+  render(list) {
+    const j = JSON.stringify(list);
+    if (j === lastJson) return; // не перерисовываем без изменений (раз в 2 с приходит обновление)
+    lastJson = j; profiles = list; redraw();
+  },
+  closeForm() { form = null; $("overlay").classList.add("hidden"); },
+  formError(e) { setCheck(e, false); },
+  resolved(token, text) { if (token === resolveToken) { $("resolveMsg").textContent = text; $("resolveMsg").className = "ssh sub" + (text.startsWith("⚠") ? " err" : ""); } },
+  checkResult(token, ok, text) { if (token === checkToken) { setCheck(text, ok); $("fCheck").disabled = false; } },
+  toast(text, isErr) {
+    const t = $("toast"); t.textContent = text; t.className = isErr ? "err" : "";
+    clearTimeout(window.__tt); window.__tt = setTimeout(() => t.classList.add("hidden"), 4500);
+  },
+};
+
+$("add").onclick = () => openForm("create", null);
+$("fKind").onchange = syncKind;
+$("fBypass").onchange = syncKind;
+for (const id of ["fHost", "fPort", "fUser", "fKey"]) $(id).addEventListener("input", scheduleResolve);
+$("fCancel").onclick = () => ui.closeForm();
+$("fSave").onclick = () => {
+  const f = readForm();
+  const miss = proxyMissing(f.proxy);
+  if (miss) { setCheck(miss + " — без прокси профиль не работает", false); return; }
+  send({ cmd: "save", mode: form.mode, name: f.name, proxy: f.proxy, identity: f.identity });
+};
+$("fCheck").onclick = () => {
+  const f = readForm();
+  const miss = proxyMissing(f.proxy);
+  if (miss) { setCheck(miss, false); return; }
+  checkToken++; $("fCheck").disabled = true;
+  setCheck(f.proxy.kind === "ssh" ? "Поднимаю SSH-туннель и проверяю внешний IP…" : "Проверяю прокси и внешний IP…", null);
+  send({ cmd: "check", token: checkToken, proxy: f.proxy, country: f.country || null });
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") ui.closeForm();
+  if (e.key === "Enter" && form) $("fSave").click();
+});
+send({ cmd: "ready" });
+</script>
+</body>
+</html>

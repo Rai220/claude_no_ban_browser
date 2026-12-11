@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; --bg:#f3f3f3; --fg:#1d1d1f; --mut:#6e6e73; --line:#d6d6d6; --field:#fff; --ok:#1f8a3b; --bad:#c62828; --warn:#a15c00; --acc:#0a66d8; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#2a2a2c; --fg:#f2f2f2; --mut:#a0a0a5; --line:#444; --field:#1c1c1e; --ok:#4cc36a; --bad:#ff6b6b; --warn:#f0a43a; --acc:#4c9bff; } }
+  * { box-sizing: border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--fg); font:13px -apple-system, system-ui, sans-serif; overflow:hidden; }
+  #root { border-bottom:1px solid var(--line); }
+  .row { display:flex; gap:6px; align-items:center; padding:6px 8px; }
+  button { font:inherit; color:inherit; background:transparent; border:1px solid transparent; border-radius:6px; padding:4px 8px; cursor:pointer; white-space:nowrap; }
+  button:hover { background:rgba(127,127,127,.15); }
+  button.pri { background:var(--acc); color:#fff; }
+  button.icon { width:30px; padding:4px 0; font-size:15px; }
+  input, select { font:inherit; color:inherit; background:var(--field); border:1px solid var(--line); border-radius:6px; padding:5px 8px; }
+  #addr { flex:1; min-width:0; }
+  #addr:focus { outline:2px solid var(--acc); outline-offset:-1px; }
+  .badge { display:flex; align-items:center; gap:6px; padding:3px 8px; border-radius:6px; border:1px solid var(--line); max-width:260px; overflow:hidden; text-overflow:ellipsis; }
+  .dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--mut); }
+  .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.direct { background:var(--warn); }
+  .bar { padding:6px 10px; border-top:1px solid var(--line); display:flex; gap:8px; align-items:center; }
+  .panel { border-top:1px solid var(--line); padding:10px 12px; max-height:420px; overflow:auto; }
+  .panel h3 { margin:4px 0 8px; font-size:13px; }
+  .panel h3:not(:first-child) { margin-top:16px; }
+  table { border-collapse:collapse; width:100%; }
+  td { padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:middle; }
+  td.act { text-align:right; white-space:nowrap; }
+  .mut { color:var(--mut); }
+  .err { color:var(--bad); }
+  .form { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .hidden { display:none !important; }
+  #blocked { position:fixed; inset:44px 0 0 0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; text-align:center; padding:24px; background:var(--bg); }
+  #blocked .big { font-size:20px; font-weight:600; color:var(--bad); }
+  #bmBar { display:flex; gap:4px; padding:0 8px 6px; overflow:hidden; flex-wrap:nowrap; }
+  .bm { display:flex; align-items:center; max-width:180px; border-radius:6px; padding:2px 4px 2px 8px; cursor:pointer; }
+  .bm:hover { background:rgba(127,127,127,.15); }
+  .bm span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .bm .x { visibility:hidden; padding:0 4px; margin-left:2px; border:0; }
+  .bm:hover .x { visibility:visible; }
+  #star.on { color:#e0a800; }
+  .grid { display:grid; grid-template-columns: 150px 1fr; gap:6px 10px; align-items:center; max-width:640px; }
+  .grid label { color:var(--mut); }
+  code { font-family: ui-monospace, Menlo, monospace; }
+</style>
+</head>
+<body>
+<div id="root">
+  <div class="row">
+    <button class="icon" title="Назад" data-cmd="back">◀</button>
+    <button class="icon" title="Вперёд" data-cmd="forward">▶</button>
+    <button class="icon" id="reload" title="Обновить" data-cmd="reload">⟳</button>
+    <button class="icon" title="Домой" data-cmd="home">⌂</button>
+    <input id="addr" spellcheck="false" autocomplete="off" placeholder="Адрес или поисковый запрос">
+    <button class="icon" id="star" title="Закладка (Cmd+D)" data-cmd="bm_toggle">☆</button>
+    <div class="badge" id="badge" title="Профиль и прокси"><span class="dot" id="dot"></span><span id="badgeText"></span></div>
+    <button class="icon" title="Пароли" id="btnPw">🔑</button>
+    <button class="icon" title="Профили и прокси" id="btnProf">⚙</button>
+  </div>
+
+  <div id="bmBar" class="hidden"></div>
+
+  <div class="bar hidden" id="saveBar">
+    <span>Сохранить пароль для <b id="saveOrigin"></b> (<span id="saveUser"></span>)?</span>
+    <button class="pri" id="saveYes">Сохранить</button>
+    <button id="saveNo">Не сейчас</button>
+  </div>
+
+  <div class="bar hidden" id="toast"><span id="toastText"></span><button id="toastClose">✕</button></div>
+
+  <div class="panel hidden" id="pwPanel">
+    <h3>Сохранённые пароли профиля</h3>
+    <table id="pwTable"></table>
+    <div class="mut" id="pwEmpty">Пока ничего не сохранено. Браузер предложит сохранить пароль после входа на сайт.</div>
+  </div>
+
+  <div class="panel hidden" id="profPanel">
+    <h3>Текущий профиль «<span id="curName"></span>»</h3>
+    <div class="grid" id="curForm"></div>
+    <div style="margin-top:8px"><button class="pri" id="curApply">Сохранить и перезапустить окно</button></div>
+    <div class="mut" style="margin-top:6px">Если прокси/SSH-туннель недоступен или внешний IP не в стране профиля — сеть блокируется.</div>
+
+    <h3>Другие профили</h3>
+    <button id="openLauncher">Открыть список профилей…</button>
+  </div>
+</div>
+
+<div id="blocked" class="hidden">
+  <div class="big">Сеть заблокирована</div>
+  <div id="blockedWhy"></div>
+  <div class="mut">Пока прокси не отвечает или внешний IP не в стране профиля, страницы не загружаются — прямого соединения нет. Проверка повторяется автоматически.</div>
+  <div><button class="pri" data-cmd="recheck">Проверить сейчас</button> <button id="blockedSettings">Настройки прокси</button></div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
+let blocked = false;
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+}
+
+// Сообщаем Rust нужную высоту тулбара; -1 = весь экран (блокировка).
+function fit() {
+  requestAnimationFrame(() => send({ cmd: "height", h: blocked ? -1 : Math.ceil($("root").getBoundingClientRect().height) }));
+}
+
+let PRESETS = [];
+
+function row(label, ...controls) {
+  return [el("label", {}, label), el("div", { class: "form" }, ...controls)];
+}
+
+function presetSelect(id, withNone) {
+  const s = el("select", { id });
+  if (withNone) s.append(el("option", { value: "" }, "Без подмены (реальные значения системы)"));
+  PRESETS.forEach((p, i) => s.append(el("option", { value: i }, p.name)));
+  return s;
+}
+
+// Полный редактор «личности» текущего профиля.
+function identityFields(prefix, id) {
+  const on = el("input", { type: "checkbox", id: prefix + "IdOn" });
+  on.checked = !!id;
+  const preset = presetSelect(prefix + "Preset", false);
+  preset.prepend(el("option", { value: "" }, "— заполнить из пресета —")); preset.value = "";
+  const f = (key, ph, size, val) => el("input", { id: prefix + key, placeholder: ph, size, value: val == null ? "" : val });
+  const g = id && id.geo;
+  const fields = {
+    Country: f("Country", "US", 4, id && id.country),
+    Langs: f("Langs", "en-US, en", 24, id && id.languages.join(", ")),
+    Locale: f("Locale", "en-US", 8, id && id.locale),
+    Tz: f("Tz", "America/New_York", 22, id && id.timezone),
+    Lat: f("Lat", "широта", 10, g && g.latitude),
+    Lon: f("Lon", "долгота", 10, g && g.longitude),
+  };
+  preset.addEventListener("change", () => {
+    const p = PRESETS[preset.value]; if (!p) return;
+    const i = p.identity;
+    fields.Country.value = i.country; fields.Langs.value = i.languages.join(", ");
+    fields.Locale.value = i.locale; fields.Tz.value = i.timezone;
+    fields.Lat.value = i.geo ? i.geo.latitude : ""; fields.Lon.value = i.geo ? i.geo.longitude : "";
+    on.checked = true; sync();
+  });
+  const sync = () => { for (const x of Object.values(fields)) x.disabled = !on.checked; preset.disabled = !on.checked; };
+  on.addEventListener("change", sync); sync();
+  return [
+    ...row("Подмена", el("label", {}, on, " передавать сайтам страну, язык, пояс и гео"), preset),
+    ...row("Страна (ISO)", fields.Country, el("span", { class: "mut" }, "внешний IP обязан быть в этой стране")),
+    ...row("Языки ОС", fields.Langs, el("span", { class: "mut" }, "navigator.languages, Accept-Language")),
+    ...row("Локаль системы", fields.Locale, el("span", { class: "mut" }, "форматы дат и чисел")),
+    ...row("Часовой пояс", fields.Tz),
+    ...row("Геопозиция", fields.Lat, fields.Lon, el("span", { class: "mut" }, "пусто — отказ в доступе")),
+  ];
+}
+function readIdentity(prefix) {
+  if (!$(prefix + "IdOn").checked) return null;
+  const v = (k) => $(prefix + k).value.trim();
+  const lat = parseFloat(v("Lat")), lon = parseFloat(v("Lon"));
+  return {
+    country: v("Country").toUpperCase(),
+    languages: v("Langs").split(",").map((x) => x.trim()).filter(Boolean),
+    locale: v("Locale"),
+    timezone: v("Tz"),
+    geo: isFinite(lat) && isFinite(lon) ? { latitude: lat, longitude: lon, accuracy: 50 } : null,
+  };
+}
+
+function togglePanel(id) {
+  for (const p of ["pwPanel", "profPanel"]) if (p !== id) $(p).classList.add("hidden");
+  const opening = $(id).classList.contains("hidden");
+  $(id).classList.toggle("hidden");
+  if (opening) send({ cmd: id === "pwPanel" ? "pw_list" : "prof_list" });
+  fit();
+}
+
+// ---------- API для Rust ----------
+window.ui = {
+  setUrl(url) { if (document.activeElement !== $("addr")) $("addr").value = url; },
+  focusAddr() { $("addr").focus(); $("addr").select(); },
+  setLoading(on) { $("reload").textContent = on ? "✕" : "⟳"; $("reload").dataset.cmd = on ? "stop" : "reload"; },
+  setProfile(name, proxyText, state) {
+    $("badgeText").textContent = name + " · " + proxyText;
+    $("dot").className = "dot " + state; // ok | bad | direct
+  },
+  setBlocked(why) {
+    blocked = why !== null;
+    $("blocked").classList.toggle("hidden", !blocked);
+    if (blocked) $("blockedWhy").textContent = why;
+    fit();
+  },
+  askSave(origin, user) {
+    $("saveOrigin").textContent = origin; $("saveUser").textContent = user || "без логина";
+    $("saveBar").classList.remove("hidden"); fit();
+  },
+  toast(text, isErr) {
+    $("toastText").textContent = text; $("toastText").className = isErr ? "err" : "";
+    $("toast").classList.remove("hidden"); fit();
+    clearTimeout(window.__toastT); window.__toastT = setTimeout(() => { $("toast").classList.add("hidden"); fit(); }, 6000);
+  },
+  passwords(index) {
+    const t = $("pwTable"); t.replaceChildren();
+    const entries = Object.entries(index);
+    $("pwEmpty").classList.toggle("hidden", entries.length > 0);
+    for (const [origin, users] of entries) for (const u of users) {
+      const pwCell = el("td", { class: "mut" }, "••••••••");
+      t.append(el("tr", {}, el("td", {}, origin), el("td", {}, u || "—"), pwCell,
+        el("td", { class: "act" },
+          el("button", { onclick: () => send({ cmd: "pw_reveal", origin, user: u }) }, "Показать"),
+          el("button", { onclick: () => send({ cmd: "pw_delete", origin, user: u }) }, "Удалить"))));
+      pwCell.dataset.key = origin + "\u0000" + u;
+    }
+    fit();
+  },
+  revealed(origin, user, pw) {
+    for (const td of document.querySelectorAll("#pwTable td[data-key]"))
+      if (td.dataset.key === origin + "\u0000" + user) { td.textContent = pw; td.className = ""; }
+  },
+  profiles(current, presets) {
+    PRESETS = presets;
+    $("curName").textContent = current.name;
+    $("curForm").replaceChildren(
+      ...row("Прокси", el("span", {}, current.proxy_text), el("span", { class: "mut" }, "меняется в списке профилей")),
+      ...identityFields("cur", current.identity));
+    fit();
+  },
+  bookmarks(list, current) {
+    const bar = $("bmBar"); bar.replaceChildren();
+    list.forEach((b, i) => {
+      bar.append(el("div", { class: "bm", title: b.url, onclick: () => send({ cmd: "bm_open", i }) },
+        el("span", {}, b.title),
+        el("button", { class: "x", title: "Удалить", onclick: (e) => { e.stopPropagation(); send({ cmd: "bm_delete", i }); } }, "✕")));
+    });
+    bar.classList.toggle("hidden", list.length === 0);
+    const on = list.some((b) => b.url === current);
+    $("star").textContent = on ? "★" : "☆"; $("star").classList.toggle("on", on);
+    fit();
+  },
+};
+
+// ---------- события ----------
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-cmd]");
+  if (b) send({ cmd: b.dataset.cmd });
+});
+$("addr").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { send({ cmd: "go", input: $("addr").value }); $("addr").blur(); }
+  if (e.key === "Escape") $("addr").blur();
+});
+$("addr").addEventListener("focus", () => setTimeout(() => $("addr").select(), 0));
+$("btnPw").onclick = () => togglePanel("pwPanel");
+$("btnProf").onclick = $("badge").onclick = () => togglePanel("profPanel");
+$("blockedSettings").onclick = () => { $("profPanel").classList.remove("hidden"); send({ cmd: "prof_list" }); ui.setBlocked(null); };
+$("saveYes").onclick = () => { send({ cmd: "pw_save_yes" }); $("saveBar").classList.add("hidden"); fit(); };
+$("saveNo").onclick = () => { send({ cmd: "pw_save_no" }); $("saveBar").classList.add("hidden"); fit(); };
+$("toastClose").onclick = () => { $("toast").classList.add("hidden"); fit(); };
+$("openLauncher").onclick = () => send({ cmd: "open_launcher" });
+$("curApply").onclick = () => send({ cmd: "prof_apply", identity: readIdentity("cur") });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") { $("pwPanel").classList.add("hidden"); $("profPanel").classList.add("hidden"); fit(); }
+});
+send({ cmd: "ready" });
+</script>
+</body>
+</html>

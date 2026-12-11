@@ -1,0 +1,54 @@
+//! Меню приложения. На macOS без пунктов «Правка» в WebView не работают Cmd+C/V/X/A.
+
+use muda::{Menu, MenuItem, PredefinedMenuItem as P, Submenu, accelerator::Accelerator};
+
+/// `browser` — добавить пункты навигации (для окна профиля).
+pub fn build(browser: bool) -> Menu {
+    let acc = |s: &str| s.parse::<Accelerator>().ok();
+    let profiles = MenuItem::with_id("profiles", "Профили…", true, acc("CmdOrCtrl+Shift+P"));
+    let app = Submenu::with_items(
+        "minibrowser",
+        true,
+        &[
+            &P::about(None, None),
+            &P::separator(),
+            &profiles,
+            &P::separator(),
+            &P::hide(None),
+            &P::quit(None),
+        ],
+    )
+    .unwrap();
+    let edit = Submenu::with_items(
+        "Правка",
+        true,
+        &[
+            &P::undo(None),
+            &P::redo(None),
+            &P::separator(),
+            &P::cut(None),
+            &P::copy(None),
+            &P::paste(None),
+            &P::select_all(None),
+        ],
+    )
+    .unwrap();
+    let window =
+        Submenu::with_items("Окно", true, &[&P::minimize(None), &P::fullscreen(None)]).unwrap();
+    if !browser {
+        return Menu::with_items(&[&app, &edit, &window]).unwrap();
+    }
+    let nav = Submenu::with_items(
+        "Навигация",
+        true,
+        &[
+            &MenuItem::with_id("focus_addr", "Адресная строка", true, acc("CmdOrCtrl+L")),
+            &MenuItem::with_id("reload", "Обновить", true, acc("CmdOrCtrl+R")),
+            &MenuItem::with_id("back", "Назад", true, acc("CmdOrCtrl+BracketLeft")),
+            &MenuItem::with_id("forward", "Вперёд", true, acc("CmdOrCtrl+BracketRight")),
+            &MenuItem::with_id("bookmark", "Добавить/убрать закладку", true, acc("CmdOrCtrl+D")),
+        ],
+    )
+    .unwrap();
+    Menu::with_items(&[&app, &edit, &nav, &window]).unwrap()
+}
