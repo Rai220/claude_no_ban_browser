@@ -54,3 +54,53 @@ pub fn activate_self() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn yield_and_activate(_pid: i32) {}
+
+/// Конфигурация WKWebView, у которой всё хранилище сайтов (cookies, localStorage,
+/// IndexedDB, кэш, service workers, HSTS…) лежит в `dir`, а не в ~/Library/WebKit.
+///
+/// Публичного API для этого в WebKit нет: используется `_WKWebsiteDataStoreConfiguration
+/// initWithDirectory:` (на нём построен и публичный `dataStoreForIdentifier:`).
+/// None — если этих методов нет в системе; тогда вызывающий откатывается на хранилище
+/// по идентификатору.
+#[cfg(target_os = "macos")]
+pub fn custom_store_supported() -> bool {
+    use objc2::runtime::AnyClass;
+    use objc2::{ClassType, sel};
+    AnyClass::get(c"_WKWebsiteDataStoreConfiguration")
+        .is_some_and(|c| c.instance_method(sel!(initWithDirectory:)).is_some())
+        && objc2_web_kit::WKWebsiteDataStore::class()
+            .instance_method(sel!(_initWithConfiguration:))
+            .is_some()
+}
+
+#[cfg(target_os = "macos")]
+pub fn webview_config_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{MainThreadMarker, msg_send};
+    use objc2_foundation::{NSString, NSURL};
+    use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
+
+    let mtm = MainThreadMarker::new()?;
+    if !custom_store_supported() {
+        return None;
+    }
+    let conf_cls = AnyClass::get(c"_WKWebsiteDataStoreConfiguration")?;
+    std::fs::create_dir_all(dir).ok()?;
+    let path = NSString::from_str(dir.to_str()?);
+    let url = NSURL::fileURLWithPath_isDirectory(&path, true);
+    unsafe {
+        let conf: Allocated<AnyObject> = msg_send![conf_cls, alloc];
+        let conf: Option<Retained<AnyObject>> = msg_send![conf, initWithDirectory: &*url];
+        let conf = conf?;
+        let store: Allocated<WKWebsiteDataStore> = mtm.alloc();
+        let store: Option<Retained<WKWebsiteDataStore>> = msg_send![store, _initWithConfiguration: &*conf];
+        let store = store?;
+        if !store.isPersistent() {
+            return None;
+        }
+        let config = WKWebViewConfiguration::new(mtm);
+        config.setWebsiteDataStore(&store);
+        Some(config)
+    }
+}

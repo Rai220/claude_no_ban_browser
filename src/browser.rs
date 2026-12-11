@@ -346,10 +346,17 @@ impl App {
         }
         b = b.with_initialization_script(INJECT_JS);
 
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        // Cookies/кэш/localStorage — в каталоге профиля (profiles/<имя>/web).
+        #[cfg(target_os = "macos")]
         {
-            use wry::WebViewBuilderExtDarwin;
-            b = b.with_data_store_identifier(self.profile.store_identifier());
+            use wry::{WebViewBuilderExtDarwin, WebViewBuilderExtMacos};
+            match crate::macos::webview_config_in(&self.profile.web_dir()) {
+                Some(config) => b = b.with_webview_configuration(config),
+                None => {
+                    eprintln!("WebKit не поддерживает свою папку данных — хранилище в ~/Library/WebKit");
+                    b = b.with_data_store_identifier(self.profile.store_identifier());
+                }
+            }
         }
         if let Some(p) = self.effective_proxy.as_ref().and_then(ProxySettings::to_wry) {
             b = b.with_proxy_config(p);
@@ -739,6 +746,13 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     // Прокси обязателен — без него окно не открывается.
     profile.validate()?;
     let lock = profile.lock()?;
+    // Cookies и кэш прежних версий — из ~/Library/WebKit в каталог профиля.
+    #[cfg(target_os = "macos")]
+    if crate::macos::custom_store_supported()
+        && let Err(e) = profile.migrate_legacy_store()
+    {
+        eprintln!("данные сайтов не перенесены: {e}");
+    }
     let session = profile.load_session();
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -773,6 +787,8 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
                 size: LogicalSize::new(w, TOOLBAR_HEIGHT).into(),
             })
             .with_html(UI_HTML)
+            // Свои страницы ничего не хранят — ничего и не пишется в ~/Library/WebKit.
+            .with_incognito(true)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let _ = ev.send_event(UserEvent::ToolbarIpc(req.into_body()));
             })

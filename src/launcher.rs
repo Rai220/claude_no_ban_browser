@@ -6,7 +6,7 @@ use crate::passwords::PasswordStore;
 use crate::profile::Profile;
 use crate::proxy::ProxySettings;
 use crate::tunnel::{self, Tunnel};
-use crate::{geoip, js, menu, spawn_profile};
+use crate::{geoip, js, menu, spawn_profile, vault};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +22,6 @@ enum Ev {
     Ipc(String),
     CheckDone { token: u64, result: Result<String, String> },
     Resolved { token: u64, text: String },
-    StoreRemoved { name: String, result: Result<(), String> },
     Tick,
 }
 
@@ -121,8 +120,13 @@ impl Launcher {
 
     fn save(&self, msg: &Value) -> Result<(), String> {
         let name = msg["name"].as_str().unwrap_or("").trim().to_string();
-        let proxy: ProxySettings = parse::<ProxySettings>(&msg["proxy"])?.normalized();
+        let mut proxy: ProxySettings = parse::<ProxySettings>(&msg["proxy"])?.normalized();
         proxy.require()?;
+        if proxy.is_ssh() {
+            proxy = store_ssh_keys(proxy)?;
+        } else {
+            proxy.vault_keys.clear();
+        }
         // identity: объект — задать, null — без подмены, "keep" — оставить как есть.
         let keep = msg["identity"].as_str() == Some("keep");
         let identity: Option<Identity> = if keep { None } else { parse(&msg["identity"])? };
@@ -136,6 +140,7 @@ impl Launcher {
             }
             p.save()?;
         }
+        forget_unused_keys();
         Ok(())
     }
 
@@ -145,16 +150,12 @@ impl Launcher {
         }
         let profile = Profile::load(name);
         if let Ok(p) = &profile {
-            // Пароли — из связки ключей.
+            // Пароли — из хранилища браузера.
             let _ = PasswordStore::open(p).delete_all();
-            // Cookies/кэш — хранилище WebKit (только если профиль хоть раз открывался).
-            if p.dir().join(".lock").exists() {
-                let id = p.store_identifier();
-                let ev = self.events.clone();
-                let n = name.to_string();
-                remove_store(&id, move |result| {
-                    let _ = ev.send_event(Ev::StoreRemoved { name: n, result });
-                });
+            // Cookies/кэш прежних версий, ещё не перенесённые из ~/Library/WebKit.
+            // Нынешние лежат в каталоге профиля и удаляются вместе с ним.
+            for dir in p.legacy_store_dirs() {
+                let _ = std::fs::remove_dir_all(dir);
             }
         }
         match &profile {
@@ -165,6 +166,7 @@ impl Launcher {
                 std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
         }
+        forget_unused_keys();
         self.toast(&format!("Профиль «{name}» удалён"), false);
         Ok(())
     }
@@ -224,7 +226,9 @@ impl Launcher {
                             Some(a) => format!("Host «{a}» из ~/.ssh/config: "),
                             None => String::new(),
                         };
-                        let key = if keys.is_empty() {
+                        let key = if !p.vault_keys.is_empty() {
+                            format!("ключ в хранилище браузера: {}", p.vault_keys.join(", "))
+                        } else if keys.is_empty() {
                             "ключ: ssh-agent / стандартные".to_string()
                         } else {
                             format!("ключ {}", keys.join(", "))
@@ -239,15 +243,77 @@ impl Launcher {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn remove_store(id: &[u8; 16], cb: impl FnOnce(Result<(), String>) + Send + 'static) {
-    use wry::WebViewExtDarwin;
-    WebView::remove_data_store(id, move |r| cb(r.map_err(|e| e.to_string())));
+/// Копирует SSH-ключи профиля в хранилище браузера, чтобы профиль не зависел от
+/// ~/.ssh: явно указанный файл или те ключи, что ssh взял бы сам (по ~/.ssh/config).
+/// Заодно фиксирует пользователя, порт и адрес, найденные в ~/.ssh/config.
+/// Нет файлов ключей (только ssh-agent) — профиль остаётся на ключах ssh.
+fn store_ssh_keys(mut p: ProxySettings) -> Result<ProxySettings, String> {
+    if let Some(path) = p.key.take() {
+        p.vault_keys = vec![vault::import_ssh_key(std::path::Path::new(&path))?];
+    } else if !p.vault_keys.is_empty() {
+        let data = vault::read()?;
+        if let Some(missing) = p.vault_keys.iter().find(|k| !data.ssh_keys.contains_key(*k)) {
+            return Err(format!("ключа «{missing}» нет в хранилище — укажите файл ключа"));
+        }
+        return Ok(p);
+    } else {
+        p.validate()?;
+        let r = tunnel::resolve(&p)?;
+        if r.keys.is_empty() {
+            return Ok(p);
+        }
+        p.vault_keys = r
+            .keys
+            .iter()
+            .map(|k| vault::import_ssh_key(std::path::Path::new(k)))
+            .collect::<Result<_, _>>()?;
+        if p.user.is_none() && !r.user.is_empty() {
+            p.user = Some(r.user.clone());
+        }
+        if p.port == 0 {
+            p.port = r.port;
+        }
+        if r.alias.as_deref() == Some(p.host.as_str()) {
+            p.host = r.hostname.clone(); // имя Host из ~/.ssh/config → сам адрес
+        }
+    }
+    Ok(p)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn remove_store(_: &[u8; 16], cb: impl FnOnce(Result<(), String>) + Send + 'static) {
-    cb(Ok(()));
+/// Однократно при запуске: SSH-профили, ключи которых ещё в ~/.ssh, переводятся
+/// на хранилище браузера.
+fn migrate_keys_to_vault() {
+    for (name, p) in Profile::list() {
+        let Ok(mut p) = p else { continue };
+        if !p.proxy.is_ssh() || !p.proxy.vault_keys.is_empty() {
+            continue;
+        }
+        match store_ssh_keys(p.proxy.clone()) {
+            Ok(proxy) if !proxy.vault_keys.is_empty() => {
+                p.proxy = proxy;
+                if let Err(e) = p.save() {
+                    eprintln!("«{name}»: {e}");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("«{name}»: ключ не перенесён в хранилище: {e}"),
+        }
+    }
+}
+
+/// Ключи в хранилище, которыми не пользуется ни один профиль, — удалить.
+fn forget_unused_keys() {
+    let mut used = Vec::new();
+    for (_, p) in Profile::list() {
+        match p {
+            Ok(p) => used.extend(p.proxy.vault_keys),
+            // Настройки профиля не читаются — неизвестно, какие ключи ему нужны.
+            Err(_) => return,
+        }
+    }
+    if let Err(e) = vault::forget_unused_keys(&used) {
+        eprintln!("хранилище ключей: {e}");
+    }
 }
 
 pub fn run() -> ! {
@@ -271,6 +337,7 @@ pub fn run() -> ! {
         let ev = events.clone();
         WebViewBuilder::new()
             .with_html(HTML)
+            .with_incognito(true)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let _ = ev.send_event(Ev::Ipc(req.into_body()));
             })
@@ -292,6 +359,7 @@ pub fn run() -> ! {
 
     // Туннели от упавших окон, которыми никто не пользуется, — погасить.
     std::thread::spawn(tunnel::cleanup_orphans);
+    std::thread::spawn(migrate_keys_to_vault);
 
     let mut app = Launcher { view, events };
     event_loop.run(move |event, _, control_flow| {
@@ -309,9 +377,6 @@ pub fn run() -> ! {
             }
             Event::UserEvent(Ev::Resolved { token, text }) => {
                 app.ui(format!("ui.resolved({token}, {})", js(text)));
-            }
-            Event::UserEvent(Ev::StoreRemoved { name, result: Err(e) }) => {
-                app.toast(&format!("«{name}»: не удалось удалить cookies: {e}"), true);
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 *control_flow = ControlFlow::Exit

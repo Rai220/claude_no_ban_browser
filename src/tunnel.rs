@@ -4,7 +4,8 @@
 //! локальный SOCKS5. Один туннель к одному серверу общий для всех окон: при старте
 //! окно переиспользует уже поднятый туннель, последнее закрывшееся окно гасит ssh.
 //!
-//! Ключ: если не указан явно, берётся из ~/.ssh/config — Host, чей HostName совпадает
+//! Ключ: из хранилища браузера (vault_keys) — тогда ssh получает его во временном
+//! файле 0600 только на время входа; иначе явно указанный файл; иначе из ~/.ssh/config — Host, чей HostName совпадает
 //! с введённым адресом (или введено само имя Host), иначе ssh-agent и стандартные ключи.
 //!
 //! Обход VPN: с `interface` (например en0) ssh ходит к серверу через ProxyCommand,
@@ -122,10 +123,11 @@ pub fn resolve(p: &ProxySettings) -> Result<Resolved, String> {
         })
     };
     let dest = alias.clone().unwrap_or_else(|| host.to_string());
-    let cfg = ssh_g(&connect_overrides(p, alias.is_some(), &dest))
+    let cfg = ssh_g(&connect_overrides(p, alias.is_some(), &dest, &explicit_keys(p)))
         .ok_or_else(|| format!("ssh не принимает адрес «{host}»"))?;
     let get = |k: &str| cfg.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
     let keys = match &p.key {
+        _ if !p.vault_keys.is_empty() => p.vault_keys.iter().map(|k| format!("vault:{k}")).collect(),
         Some(k) => vec![k.clone()],
         None => cfg
             .iter()
@@ -144,8 +146,18 @@ pub fn resolve(p: &ProxySettings) -> Result<Resolved, String> {
     })
 }
 
+/// Ключи, заданные в профиле явно. Для ключей из хранилища — их имена (для `ssh -G`
+/// файлы не нужны; при запуске ssh вместо имён подставляются временные файлы).
+fn explicit_keys(p: &ProxySettings) -> Vec<String> {
+    if !p.vault_keys.is_empty() {
+        p.vault_keys.clone()
+    } else {
+        p.key.iter().cloned().collect()
+    }
+}
+
 /// Явные параметры профиля поверх ~/.ssh/config (в виде аргументов ssh).
-fn connect_overrides(p: &ProxySettings, has_alias: bool, dest: &str) -> Vec<String> {
+fn connect_overrides(p: &ProxySettings, has_alias: bool, dest: &str, keys: &[String]) -> Vec<String> {
     let mut a = Vec::new();
     match (&p.user, has_alias) {
         (Some(u), _) => a.extend(["-l".into(), u.clone()]),
@@ -156,8 +168,11 @@ fn connect_overrides(p: &ProxySettings, has_alias: bool, dest: &str) -> Vec<Stri
     if p.port != 0 {
         a.extend(["-p".into(), p.port.to_string()]);
     }
-    if let Some(k) = &p.key {
-        a.extend(["-i".into(), k.clone(), "-o".into(), "IdentitiesOnly=yes".into()]);
+    for k in keys {
+        a.extend(["-i".into(), k.clone()]);
+    }
+    if !keys.is_empty() {
+        a.extend(["-o".into(), "IdentitiesOnly=yes".into()]);
     }
     a.push(dest.to_string());
     a
@@ -188,7 +203,10 @@ fn tunnels_dir() -> PathBuf {
 
 fn tunnel_id(p: &ProxySettings) -> String {
     // FNV-1a по параметрам подключения.
-    let key = format!("{}|{:?}|{}|{:?}|{:?}", p.host, p.user, p.port, p.key, p.interface);
+    let mut key = format!("{}|{:?}|{}|{:?}|{:?}", p.host, p.user, p.port, p.key, p.interface);
+    if !p.vault_keys.is_empty() {
+        key += &format!("|{:?}", p.vault_keys);
+    }
     let mut h: u64 = 0xcbf29ce484222325;
     for b in key.bytes() {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
@@ -318,7 +336,14 @@ impl Tunnel {
         }
         let port = free_port(prev.map(|s| s.port))?;
         let log = tunnels_dir().join(format!("{}.log", self.id));
-        let child = self.spawn_ssh(port, &log)?;
+        // Ключи из хранилища — во временных файлах только до окончания входа.
+        let vault_files = crate::vault::KeyFiles::write(&self.settings.vault_keys, &tunnels_dir(), &self.id)?;
+        let keys: Vec<String> = if vault_files.0.is_empty() {
+            self.settings.key.iter().cloned().collect()
+        } else {
+            vault_files.0.iter().map(|p| p.display().to_string()).collect()
+        };
+        let child = self.spawn_ssh(port, &log, &keys)?;
         let pid = child.id() as i32;
         self.child = Some(child);
         let deadline = Instant::now() + START_TIMEOUT;
@@ -343,7 +368,7 @@ impl Tunnel {
         Ok(())
     }
 
-    fn spawn_ssh(&self, port: u16, log: &Path) -> Result<Child, String> {
+    fn spawn_ssh(&self, port: u16, log: &Path, keys: &[String]) -> Result<Child, String> {
         let p = &self.settings;
         let mut cmd = Command::new(SSH);
         cmd.args(["-N", "-D", &format!("127.0.0.1:{port}")]);
@@ -368,7 +393,7 @@ impl Tunnel {
             cmd.args(["-o", "ProxyJump=none", "-o"]);
             cmd.arg(format!("ProxyCommand=\"{exe}\" --ssh-transport %h %p {iface}"));
         }
-        cmd.args(connect_overrides(p, self.resolved.alias.is_some(), &self.resolved.dest));
+        cmd.args(connect_overrides(p, self.resolved.alias.is_some(), &self.resolved.dest, keys));
         let log_file = File::create(log).map_err(|e| e.to_string())?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -428,6 +453,13 @@ pub fn cleanup_orphans() {
     let Ok(rd) = fs::read_dir(tunnels_dir()) else { return };
     for e in rd.flatten() {
         let path = e.path();
+        if path.extension().is_some_and(|x| x == "key") {
+            // Ключ, оставшийся после падения: живёт только под блокировкой туннеля.
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let id = name.split('.').next().unwrap_or_default().to_string();
+            let _ = with_tunnel_lock(&id, || fs::remove_file(&path));
+            continue;
+        }
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
@@ -561,10 +593,10 @@ mod tests {
     #[test]
     fn overrides_for_bare_ip_default_to_root() {
         let p = ProxySettings::parse("ssh://203.0.113.7").unwrap();
-        assert_eq!(connect_overrides(&p, false, "203.0.113.7"), ["-l", "root", "203.0.113.7"]);
-        assert_eq!(connect_overrides(&p, true, "alias"), ["alias"]);
+        assert_eq!(connect_overrides(&p, false, "203.0.113.7", &[]), ["-l", "root", "203.0.113.7"]);
+        assert_eq!(connect_overrides(&p, true, "alias", &[]), ["alias"]);
         let p = ProxySettings::parse("ssh://admin@203.0.113.7:2222").unwrap();
-        assert_eq!(connect_overrides(&p, false, "203.0.113.7"), ["-l", "admin", "-p", "2222", "203.0.113.7"]);
+        assert_eq!(connect_overrides(&p, false, "203.0.113.7", &[]), ["-l", "admin", "-p", "2222", "203.0.113.7"]);
     }
 
     #[test]

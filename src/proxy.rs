@@ -31,6 +31,10 @@ pub struct ProxySettings {
     /// SSH: путь к ключу (None — из ~/.ssh/config, ssh-agent или стандартные ключи).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// SSH: ключи из хранилища браузера (имена в vault). Если заданы — используются
+    /// только они, файлы из ~/.ssh не нужны.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_keys: Vec<String>,
     /// SSH: сетевой интерфейс для соединения с сервером, например en0 — в обход VPN.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
@@ -58,6 +62,7 @@ impl ProxySettings {
         self.host = self.host.trim().to_string();
         self.user = clean(self.user);
         self.interface = clean(self.interface);
+        self.vault_keys.retain(|k| !k.trim().is_empty());
         self.key = clean(self.key).map(|k| match k.strip_prefix("~/") {
             Some(rest) => dirs::home_dir().map(|h| h.join(rest).display().to_string()).unwrap_or(k),
             None => k,
@@ -165,6 +170,9 @@ impl ProxySettings {
                 }
                 if let Some(i) = &self.interface {
                     s += &format!(" через {i}");
+                }
+                if !self.vault_keys.is_empty() {
+                    s += " · ключ в хранилище";
                 }
                 s
             }

@@ -20,6 +20,7 @@ mod passwords;
 mod profile;
 mod proxy;
 mod tunnel;
+mod vault;
 
 use identity::Identity;
 use profile::Profile;

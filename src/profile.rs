@@ -1,5 +1,5 @@
 //! Профили: у каждого свой каталог, обязательный прокси, своё хранилище
-//! cookies/кэша (отдельный WKWebsiteDataStore), свои пароли и закладки.
+//! cookies/кэша (`web/` в каталоге профиля), свои пароли и закладки.
 
 use crate::identity::Identity;
 use crate::proxy::ProxySettings;
@@ -26,7 +26,8 @@ pub struct Profile {
     /// Свой User-Agent; None — Chrome для macOS по умолчанию (см. chrome.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
-    /// Идентификатор изолированного хранилища WebKit (cookies, localStorage, кэш).
+    /// Идентификатор хранилища WebKit в ~/Library/WebKit — прежнее место данных сайтов
+    /// (до переноса в `web/`) и запасной вариант, если WebKit не умеет свою папку.
     pub store_id: String,
 }
 
@@ -200,6 +201,48 @@ impl Profile {
 
     pub fn save_session(&self, s: &Session) -> Result<(), String> {
         write_json(&self.dir().join("session.json"), s)
+    }
+
+    /// Cookies, localStorage, IndexedDB, кэш — в каталоге профиля.
+    pub fn web_dir(&self) -> PathBuf {
+        self.dir().join("web")
+    }
+
+    /// Где лежало хранилище WebKit до переноса в `web/` (бандл и голый бинарник).
+    pub fn legacy_store_dirs(&self) -> Vec<PathBuf> {
+        let Ok(id) = uuid::Uuid::parse_str(&self.store_id) else { return Vec::new() };
+        let Some(home) = dirs::home_dir() else { return Vec::new() };
+        let ids = [id.hyphenated().to_string(), id.hyphenated().to_string().to_uppercase()];
+        ["local.minibrowser", "minibrowser"]
+            .iter()
+            .flat_map(|app| ids.iter().map(move |i| (app, i)))
+            .map(|(app, i)| home.join("Library/WebKit").join(app).join("WebsiteDataStore").join(i))
+            .filter(|p| p.is_dir())
+            .collect()
+    }
+
+    /// Переносит cookies и кэш из ~/Library/WebKit в `web/` (однократно, профиль
+    /// должен быть захвачен этим процессом). Из нескольких копий берётся свежая.
+    pub fn migrate_legacy_store(&self) -> Result<(), String> {
+        let legacy = self.legacy_store_dirs();
+        if legacy.is_empty() {
+            return Ok(());
+        }
+        let web = self.web_dir();
+        if !web.exists() {
+            let mtime = |p: &PathBuf| {
+                let cookies = p.join("Cookies/Cookies.binarycookies");
+                fs::metadata(if cookies.exists() { cookies } else { p.clone() })
+                    .and_then(|m| m.modified())
+                    .ok()
+            };
+            let newest = legacy.iter().max_by_key(|p| mtime(p)).cloned().unwrap_or_default();
+            fs::rename(&newest, &web).map_err(|e| format!("перенос {}: {e}", newest.display()))?;
+        }
+        for p in legacy {
+            let _ = fs::remove_dir_all(p);
+        }
+        Ok(())
     }
 
     pub fn store_identifier(&self) -> [u8; 16] {

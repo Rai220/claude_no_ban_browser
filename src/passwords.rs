@@ -1,52 +1,36 @@
-//! Хранилище паролей. Сами пароли лежат в системном хранилище секретов
-//! (macOS Keychain / Windows Credential Manager / Secret Service), по одной
-//! записи на origin. На диске хранится только индекс «origin → логины» без паролей.
+//! Пароли сайтов профиля. Лежат в собственном зашифрованном хранилище браузера
+//! ([`crate::vault`]), а не в системном — по списку учётных записей на origin.
 
 use crate::profile::Profile;
-use serde::{Deserialize, Serialize};
+use crate::vault;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Credential {
-    pub username: String,
-    pub password: String,
-}
+pub use crate::vault::Credential;
 
 pub struct PasswordStore {
-    service: String,
-    index_path: PathBuf,
-    index: BTreeMap<String, Vec<String>>,
+    profile: String,
+    /// origin → учётные записи; копия раздела профиля из хранилища.
+    creds: BTreeMap<String, Vec<Credential>>,
 }
 
 impl PasswordStore {
     pub fn open(profile: &Profile) -> Self {
-        let index_path = profile.dir().join("passwords-index.json");
-        let index = fs::read_to_string(&index_path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        Self {
-            service: format!("minibrowser.{}", profile.name),
-            index_path,
-            index,
-        }
+        Self::open_named(&profile.name)
     }
 
-    fn entry(&self, origin: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(&self.service, origin).map_err(|e| e.to_string())
+    fn open_named(profile: &str) -> Self {
+        let creds = match vault::read() {
+            Ok(mut d) => d.passwords.remove(profile).unwrap_or_default(),
+            Err(e) => {
+                eprintln!("хранилище паролей: {e}");
+                BTreeMap::new()
+            }
+        };
+        Self { profile: profile.to_string(), creds }
     }
 
     pub fn get(&self, origin: &str) -> Vec<Credential> {
-        if !self.index.contains_key(origin) {
-            return Vec::new(); // не дёргаем Keychain без нужды
-        }
-        self.entry(origin)
-            .and_then(|e| e.get_password().map_err(|e| e.to_string()))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        self.creds.get(origin).cloned().unwrap_or_default()
     }
 
     /// true, если такая пара логин/пароль уже сохранена.
@@ -68,43 +52,39 @@ impl PasswordStore {
     }
 
     fn write(&mut self, origin: &str, creds: Vec<Credential>) -> Result<(), String> {
-        let entry = self.entry(origin)?;
-        if creds.is_empty() {
-            let _ = entry.delete_credential();
-            self.index.remove(origin);
-        } else {
-            let json = serde_json::to_string(&creds).map_err(|e| e.to_string())?;
-            entry.set_password(&json).map_err(|e| e.to_string())?;
-            self.index.insert(
-                origin.to_string(),
-                creds.iter().map(|c| c.username.clone()).collect(),
-            );
-        }
-        self.save_index()
-    }
-
-    fn save_index(&self) -> Result<(), String> {
-        if let Some(dir) = self.index_path.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let text = serde_json::to_string_pretty(&self.index).map_err(|e| e.to_string())?;
-        fs::write(&self.index_path, text).map_err(|e| e.to_string())
-    }
-
-    /// Удаляет все пароли профиля из связки ключей (при удалении профиля).
-    pub fn delete_all(&mut self) -> Result<(), String> {
-        let origins: Vec<String> = self.index.keys().cloned().collect();
-        for origin in origins {
-            if let Ok(e) = self.entry(&origin) {
-                let _ = e.delete_credential();
+        let profile = self.profile.clone();
+        let fresh = vault::update(|d| {
+            let section = d.passwords.entry(profile.clone()).or_default();
+            if creds.is_empty() {
+                section.remove(origin);
+            } else {
+                section.insert(origin.to_string(), creds);
             }
-            self.index.remove(&origin);
-        }
+            if section.is_empty() {
+                d.passwords.remove(&profile);
+            }
+            Ok(d.passwords.get(&profile).cloned().unwrap_or_default())
+        })?;
+        self.creds = fresh;
         Ok(())
     }
 
-    /// Индекс для окна управления паролями (без самих паролей).
-    pub fn index(&self) -> &BTreeMap<String, Vec<String>> {
-        &self.index
+    /// Удаляет все пароли профиля (при удалении профиля).
+    pub fn delete_all(&mut self) -> Result<(), String> {
+        let profile = self.profile.clone();
+        vault::update(|d| {
+            d.passwords.remove(&profile);
+            Ok(())
+        })?;
+        self.creds.clear();
+        Ok(())
+    }
+
+    /// Индекс для окна управления паролями: origin → логины (без паролей).
+    pub fn index(&self) -> BTreeMap<String, Vec<String>> {
+        self.creds
+            .iter()
+            .map(|(o, c)| (o.clone(), c.iter().map(|c| c.username.clone()).collect()))
+            .collect()
     }
 }

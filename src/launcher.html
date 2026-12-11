@@ -68,6 +68,7 @@
       <label class="ssh"></label><div class="ssh sub" id="resolveMsg"></div>
       <label class="ssh">Пользователь</label><input class="ssh" id="fUser" placeholder="авто: из ~/.ssh/config или root" spellcheck="false">
       <label class="ssh">Ключ</label><input class="ssh" id="fKey" placeholder="авто: из ~/.ssh/config, ssh-agent, ~/.ssh/id_*" spellcheck="false">
+      <label class="ssh"></label><div class="ssh sub" style="white-space:normal">Ключ копируется в зашифрованное хранилище браузера — потом ~/.ssh не нужен.</div>
       <label class="ssh">В обход VPN</label>
       <div class="row ssh" style="align-items:center">
         <label><input type="checkbox" id="fBypass"> соединяться с сервером через интерфейс</label>
@@ -159,6 +160,10 @@ function syncKind() {
   $("fHost").placeholder = ssh ? "IP или Host из ~/.ssh/config" : "хост";
   $("fPort").placeholder = ssh ? "порт: авто" : "порт";
   $("fIface").disabled = !$("fBypass").checked;
+  const stored = form && form.vaultKeys && form.vaultKeys.length;
+  $("fKey").placeholder = stored
+    ? `в хранилище: ${form.vaultKeys.join(", ")} — укажите файл, чтобы заменить`
+    : "авто: из ~/.ssh/config, ssh-agent, ~/.ssh/id_*";
   scheduleResolve();
 }
 let resolveToken = 0, resolveTimer = null;
@@ -182,6 +187,7 @@ function openForm(mode, p) {
   $("fPort").value = px.port || "";
   $("fUser").value = px.user || "";
   $("fKey").value = px.key || "";
+  form.vaultKeys = px.vault_keys || [];
   $("fBypass").checked = !!px.interface;
   $("fIface").value = px.interface || "en0";
   $("resolveMsg").textContent = "";
@@ -210,6 +216,8 @@ function readProxy() {
   return {
     kind, host: $("fHost").value.trim(), port: parseInt($("fPort").value, 10) || 0,
     user: opt("fUser"), key: opt("fKey"),
+    // Ключи из хранилища сохраняются, пока не указан другой файл и галочка стоит.
+    vault_keys: ssh && !opt("fKey") && form ? form.vaultKeys : [],
     interface: ssh && $("fBypass").checked ? ($("fIface").value.trim() || "en0") : null,
   };
 }
