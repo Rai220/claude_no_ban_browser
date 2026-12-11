@@ -1,0 +1,95 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Тесты и clippy
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  bundle:
+    name: Сборка minibrowser.app (universal)
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Сборка под Apple Silicon и Intel
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Универсальный бинарник и .app
+        run: |
+          mkdir -p target/release
+          lipo -create \
+            target/aarch64-apple-darwin/release/minibrowser \
+            target/x86_64-apple-darwin/release/minibrowser \
+            -output target/release/minibrowser
+          lipo -info target/release/minibrowser
+          SKIP_BUILD=1 ./scripts/bundle.sh
+
+      - name: Архив
+        id: pack
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then VERSION="${GITHUB_REF_NAME#v}"; fi
+          NAME="minibrowser-${VERSION}-macos-universal"
+          # ditto сохраняет структуру бандла и атрибуты (zip -r ломает .app)
+          ditto -c -k --keepParent target/release/minibrowser.app "${NAME}.zip"
+          shasum -a 256 "${NAME}.zip" | tee "${NAME}.zip.sha256"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.name }}
+          path: |
+            ${{ steps.pack.outputs.name }}.zip
+            ${{ steps.pack.outputs.name }}.zip.sha256
+          if-no-files-found: error
+
+  release:
+    name: Публикация релиза
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: bundle
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "minibrowser ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --notes "Сборка для macOS 14+ (Apple Silicon и Intel). Приложение подписано ad-hoc, без нотаризации: после распаковки выполните \`xattr -dr com.apple.quarantine minibrowser.app\` или откройте через правый клик → «Открыть»."

@@ -1,9 +1,13 @@
 #!/bin/sh
 # Собирает minibrowser.app с иконкой: target/release/minibrowser.app
 #   --install  ещё и установить/обновить /Applications/minibrowser.app
+#   SKIP_BUILD=1  не собирать, а упаковать готовый target/release/minibrowser
+#                 (CI кладёт туда универсальный arm64+x86_64 бинарник)
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release
+if [ -z "${SKIP_BUILD:-}" ]; then
+  cargo build --release
+fi
 
 APP=target/release/minibrowser.app
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

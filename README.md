@@ -32,6 +32,25 @@
 - **Домашняя страница — [myip.com](https://www.myip.com/).** Окно профиля открывается на ней (и кнопка ⌂ ведёт туда же), так что сразу видно внешний IP и страну. Для отдельного профиля можно указать другую в поле `"home"` в `profile.json`.
 - **Сохранение при выходе:** cookies, закладки, пароли и размер окна каждого профиля.
 
+## Скачать
+
+Готовые сборки для macOS 14+ (Apple Silicon и Intel) лежат в [Releases](https://github.com/Rai220/claude_no_ban_browser/releases). Скачайте `minibrowser-…-macos-universal.zip`, распакуйте и перенесите `minibrowser.app` в «Программы».
+
+Приложение подписано ad-hoc и не нотаризовано, поэтому при первом запуске macOS его заблокирует. Чтобы открыть, сделайте одно из двух:
+
+- правый клик → «Открыть»;
+- снимите карантин:
+
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/minibrowser.app
+  ```
+
+Сборка с каждого коммита в `main` доступна в [Actions](https://github.com/Rai220/claude_no_ban_browser/actions), в разделе Artifacts. Новый релиз публикуется автоматически при пуше тега:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
 ## Запуск
 
 ```sh
