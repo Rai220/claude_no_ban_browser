@@ -42,13 +42,26 @@ pub fn build(browser: bool) -> Menu {
         "Навигация",
         true,
         &[
+            &MenuItem::with_id("tab_new", "Новая вкладка", true, acc("CmdOrCtrl+T")),
+            &MenuItem::with_id("tab_close", "Закрыть вкладку", true, acc("CmdOrCtrl+W")),
+            &MenuItem::with_id("tab_prev", "Предыдущая вкладка", true, acc("CmdOrCtrl+Shift+BracketLeft")),
+            &MenuItem::with_id("tab_next", "Следующая вкладка", true, acc("CmdOrCtrl+Shift+BracketRight")),
+            &P::separator(),
             &MenuItem::with_id("focus_addr", "Адресная строка", true, acc("CmdOrCtrl+L")),
             &MenuItem::with_id("reload", "Обновить", true, acc("CmdOrCtrl+R")),
             &MenuItem::with_id("back", "Назад", true, acc("CmdOrCtrl+BracketLeft")),
             &MenuItem::with_id("forward", "Вперёд", true, acc("CmdOrCtrl+BracketRight")),
+        ],
+    )
+    .unwrap();
+    let bookmarks = Submenu::with_items(
+        "Закладки",
+        true,
+        &[
+            &MenuItem::with_id("bookmarks", "Все закладки…", true, acc("CmdOrCtrl+Shift+B")),
             &MenuItem::with_id("bookmark", "Добавить/убрать закладку", true, acc("CmdOrCtrl+D")),
         ],
     )
     .unwrap();
-    Menu::with_items(&[&app, &edit, &nav, &window]).unwrap()
+    Menu::with_items(&[&app, &edit, &nav, &bookmarks, &window]).unwrap()
 }

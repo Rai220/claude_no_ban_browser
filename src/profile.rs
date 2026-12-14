@@ -7,11 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Домашняя страница: сразу видно внешний IP и страну, через которые идёт профиль.
-pub const DEFAULT_HOME: &str = "https://www.myip.com/";
-/// Прежнее значение по умолчанию — такие профили переводятся на новую домашнюю.
-const OLD_DEFAULT_HOME: &str = "https://duckduckgo.com/";
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     #[serde(skip)]
@@ -21,18 +16,12 @@ pub struct Profile {
     /// Страна/язык/пояс/геопозиция; None — без подмены (реальные значения системы).
     #[serde(default)]
     pub identity: Option<Identity>,
-    #[serde(default = "default_home")]
-    pub home: String,
     /// Свой User-Agent; None — Chrome для macOS по умолчанию (см. chrome.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
     /// Идентификатор хранилища WebKit в ~/Library/WebKit — прежнее место данных сайтов
     /// (до переноса в `web/`) и запасной вариант, если WebKit не умеет свою папку.
     pub store_id: String,
-}
-
-fn default_home() -> String {
-    DEFAULT_HOME.into()
 }
 
 pub fn base_dir() -> PathBuf {
@@ -81,9 +70,6 @@ impl Profile {
         let mut p: Profile = serde_json::from_str(&text)
             .map_err(|e| format!("повреждён {}: {e}", path.display()))?;
         p.name = name.to_string();
-        if p.home == OLD_DEFAULT_HOME {
-            p.home = DEFAULT_HOME.into();
-        }
         Ok(p)
     }
 
@@ -109,7 +95,6 @@ impl Profile {
             name: name.to_string(),
             proxy,
             identity,
-            home: default_home(),
             user_agent: None,
             store_id: uuid::Uuid::new_v4().simple().to_string(),
         };
@@ -185,8 +170,13 @@ impl Profile {
 
     // ---- закладки ----
 
-    pub fn load_bookmarks(&self) -> Vec<Bookmark> {
-        read_json(&self.dir().join("bookmarks.json")).unwrap_or_default()
+    pub fn load_bookmarks(&self) -> Result<Vec<Bookmark>, String> {
+        let path = self.dir().join("bookmarks.json");
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     pub fn save_bookmarks(&self, b: &[Bookmark]) -> Result<(), String> {
@@ -343,6 +333,17 @@ mod tests {
         drop(lock);
         assert!(eventually(|| !Profile::is_running("usa")), "после закрытия профиль свободен");
         assert_eq!(Profile::list().len(), 1);
+        assert!(p.load_bookmarks().unwrap().is_empty());
+        let saved = vec![Bookmark { title: "Поиск".into(), url: "https://example.org/".into() }];
+        p.save_bookmarks(&saved).unwrap();
+        assert_eq!(p.load_bookmarks().unwrap(), saved);
+        let other = Profile::create("other", p.proxy.clone(), None).unwrap();
+        assert!(other.load_bookmarks().unwrap().is_empty());
+        other.delete_files().unwrap();
+        p.save_bookmarks(&[]).unwrap();
+        assert!(p.load_bookmarks().unwrap().is_empty());
+        fs::write(p.dir().join("bookmarks.json"), "[").unwrap();
+        assert!(p.load_bookmarks().is_err());
         p.delete_files().unwrap();
         assert!(Profile::list().is_empty());
         let _ = fs::remove_dir_all(dir);

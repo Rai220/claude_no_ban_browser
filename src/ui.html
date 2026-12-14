@@ -17,6 +17,7 @@
   #addr { flex:1; min-width:0; }
   #addr:focus { outline:2px solid var(--acc); outline-offset:-1px; }
   .badge { display:flex; align-items:center; gap:6px; padding:3px 8px; border-radius:6px; border:1px solid var(--line); max-width:260px; overflow:hidden; text-overflow:ellipsis; }
+  #badgeText { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--mut); }
   .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.direct { background:var(--warn); }
   .bar { padding:6px 10px; border-top:1px solid var(--line); display:flex; gap:8px; align-items:center; }
@@ -30,22 +31,59 @@
   .err { color:var(--bad); }
   .form { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
   .hidden { display:none !important; }
-  #blocked { position:fixed; inset:44px 0 0 0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; text-align:center; padding:24px; background:var(--bg); }
+  #blocked { position:fixed; inset:80px 0 0 0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; text-align:center; padding:24px; background:var(--bg); }
   #blocked .big { font-size:20px; font-weight:600; color:var(--bad); }
-  #bmBar { display:flex; gap:4px; padding:0 8px 6px; overflow:hidden; flex-wrap:nowrap; }
-  .bm { display:flex; align-items:center; max-width:180px; border-radius:6px; padding:2px 4px 2px 8px; cursor:pointer; }
+  #bmBar { display:flex; gap:4px; padding:0 8px 6px; overflow-x:auto; }
+  .bm { flex:none; display:flex; align-items:center; max-width:180px; border-radius:6px; padding:2px 4px 2px 8px; cursor:pointer; }
   .bm:hover { background:rgba(127,127,127,.15); }
-  .bm span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .bm .link { padding:0; border:0; background:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .bm .x { visibility:hidden; padding:0 4px; margin-left:2px; border:0; }
-  .bm:hover .x { visibility:visible; }
+  .bm:hover .x, .bm:focus-within .x { visibility:visible; }
+  #bmSearch, .bmRow input { flex:1; min-width:0; }
+  #bmResults { max-height:300px; overflow:auto; }
+  .bmRow { display:flex; align-items:center; gap:6px; padding:4px 0; border-bottom:1px solid var(--line); }
+  .bmPage { flex:1; min-width:0; text-align:left; }
+  .bmPage span { display:block; overflow:hidden; text-overflow:ellipsis; }
+  #bmEmpty { padding:12px 0; overflow-wrap:anywhere; }
   #star.on { color:#e0a800; }
   .grid { display:grid; grid-template-columns: 150px 1fr; gap:6px 10px; align-items:center; max-width:640px; }
   .grid label { color:var(--mut); }
   code { font-family: ui-monospace, Menlo, monospace; }
+  body { height:100vh; display:flex; flex-direction:column; }
+  #root { flex:none; }
+  #tabStrip, #tabs, .tab { display:flex; align-items:center; gap:4px; }
+  #tabStrip { padding:5px 8px 0; background:rgba(127,127,127,.09); }
+  #tabs { overflow-x:auto; scrollbar-width:none; }
+  #tabs::-webkit-scrollbar { display:none; }
+  .tab { flex:0 1 210px; min-width:116px; max-width:230px; border-radius:8px 8px 0 0; padding:3px 5px; }
+  .tab.active { background:var(--field); }
+  .tab:hover:not(.active) { background:rgba(127,127,127,.12); }
+  .tabName { flex:1; min-width:0; text-align:left; overflow:hidden; text-overflow:ellipsis; }
+  .tabClose { padding:2px 5px; }
+  #home { flex:1; overflow:auto; background:var(--field); }
+  .start { width:min(860px, 90%); margin:clamp(28px, 9vh, 96px) auto 36px; }
+  .exit { display:flex; flex-wrap:wrap; align-items:center; gap:12px 24px; margin:8px 0 36px; }
+  #ip { font-size:clamp(22px, 4vw, 36px); font-weight:600; letter-spacing:-.03em; overflow-wrap:anywhere; }
+  #country { font-size:17px; }
+  .heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
+  .heading h2 { margin:0; font-size:17px; }
+  .heading button { color:var(--acc); }
+  #tiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(190px,1fr)); gap:12px; }
+  .tile { text-align:left; padding:14px; border:1px solid var(--line); border-radius:12px; }
+  .tile:hover { border-color:var(--acc); }
+  .tile span { display:block; overflow:hidden; text-overflow:ellipsis; }
+  .tile .mut { margin-top:5px; font-size:12px; }
+  .letter { width:32px; line-height:32px; text-align:center; border-radius:9px; margin-bottom:12px; font-weight:600; font-size:16px; }
+  button:disabled { opacity:.45; cursor:default; }
+  @media (max-width:760px) { .badge { max-width:100px; } }
 </style>
 </head>
 <body>
 <div id="root">
+  <div id="tabStrip">
+    <div id="tabs" aria-label="Вкладки"></div>
+    <button class="icon" data-cmd="tab_new" title="Новая вкладка (Cmd+T)">＋</button>
+  </div>
   <div class="row">
     <button class="icon" title="Назад" data-cmd="back">◀</button>
     <button class="icon" title="Вперёд" data-cmd="forward">▶</button>
@@ -53,6 +91,7 @@
     <button class="icon" title="Домой" data-cmd="home">⌂</button>
     <input id="addr" spellcheck="false" autocomplete="off" placeholder="Адрес или поисковый запрос">
     <button class="icon" id="star" title="Закладка (Cmd+D)" data-cmd="bm_toggle">☆</button>
+    <button id="btnBm" title="Все закладки (Cmd+Shift+B)" aria-controls="bmPanel">Закладки</button>
     <div class="badge" id="badge" title="Профиль и прокси"><span class="dot" id="dot"></span><span id="badgeText"></span></div>
     <button class="icon" title="Пароли" id="btnPw">🔑</button>
     <button class="icon" title="Профили и прокси" id="btnProf">⚙</button>
@@ -67,6 +106,16 @@
   </div>
 
   <div class="bar hidden" id="toast"><span id="toastText"></span><button id="toastClose">✕</button></div>
+
+  <div class="panel hidden" id="bmPanel">
+    <div class="form">
+      <h3>Закладки профиля</h3>
+      <input type="search" id="bmSearch" placeholder="Поиск по названию или адресу" autocomplete="off">
+      <button id="bmClose" title="Закрыть (Esc)">✕</button>
+    </div>
+    <div id="bmResults"></div>
+    <div class="mut" id="bmEmpty"></div>
+  </div>
 
   <div class="panel hidden" id="pwPanel">
     <h3>Сохранённые пароли профиля</h3>
@@ -85,6 +134,15 @@
   </div>
 </div>
 
+<main id="home" class="hidden">
+  <div class="start">
+    <div class="mut">Внешний IP</div>
+    <div class="exit"><span id="ip">Проверяем подключение…</span><span id="country"></span></div>
+    <div class="heading"><h2>Закладки</h2><button id="manage">Управлять</button></div>
+    <div id="tiles"></div>
+    <div id="homeEmpty" class="mut">Откройте сайт и нажмите ☆ или Cmd+D, чтобы добавить его сюда.</div>
+  </div>
+</main>
 <div id="blocked" class="hidden">
   <div class="big">Сеть заблокирована</div>
   <div id="blockedWhy"></div>
@@ -96,6 +154,9 @@
 const $ = (id) => document.getElementById(id);
 const send = (msg) => window.ipc.postMessage(JSON.stringify(msg));
 let blocked = false;
+let checking = false;
+let home = false;
+let activeTab = null;
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -108,7 +169,7 @@ function el(tag, attrs, ...kids) {
 
 // Сообщаем Rust нужную высоту тулбара; -1 = весь экран (блокировка).
 function fit() {
-  requestAnimationFrame(() => send({ cmd: "height", h: blocked ? -1 : Math.ceil($("root").getBoundingClientRect().height) }));
+  requestAnimationFrame(() => send({ cmd: "height", h: blocked || home ? -1 : Math.ceil($("root").getBoundingClientRect().height) }));
 }
 
 let PRESETS = [];
@@ -173,25 +234,123 @@ function readIdentity(prefix) {
 }
 
 function togglePanel(id) {
-  for (const p of ["pwPanel", "profPanel"]) if (p !== id) $(p).classList.add("hidden");
-  const opening = $(id).classList.contains("hidden");
-  $(id).classList.toggle("hidden");
-  if (opening) send({ cmd: id === "pwPanel" ? "pw_list" : "prof_list" });
+  const opening = id && $(id).classList.contains("hidden");
+  for (const p of document.querySelectorAll(".panel")) p.classList.toggle("hidden", !opening || p.id !== id);
+  if (opening && id === "bmPanel") {
+    $("bmSearch").value = "";
+    renderBookmarks();
+    $("bmSearch").focus();
+  } else if (opening) send({ cmd: id === "pwPanel" ? "pw_list" : "prof_list" });
   fit();
+}
+
+let bookmarks = [];
+let bookmarkError = "";
+
+function openBookmark(url, event) {
+  togglePanel(null);
+  send({ cmd: "bm_open", url, newTab: event.metaKey || event.ctrlKey || undefined });
+}
+
+function editBookmark(row, { title, url }) {
+  const input = el("input", { value: title, "aria-label": "Название закладки" });
+  const save = el("button", { class: "pri", type: "submit" }, "Сохранить");
+  input.oninput = () => { save.disabled = !input.value.trim(); };
+  input.oninput();
+  row.onsubmit = (e) => {
+    e.preventDefault();
+    if (input.value.trim()) send({ cmd: "bm_rename", url, title: input.value.trim() });
+  };
+  row.replaceChildren(input, save, el("button", { type: "button", onclick: renderBookmarks }, "Отмена"));
+  input.focus(); input.select(); fit();
+}
+
+function renderBookmarks() {
+  const results = $("bmResults");
+  results.replaceChildren();
+  const query = $("bmSearch").value.trim().toLowerCase();
+  for (const b of bookmarks) {
+    const { title, url } = b;
+    if (!title.toLowerCase().includes(query) && !url.toLowerCase().includes(query)) continue;
+    const row = el("form", { class: "bmRow" },
+      el("button", { type: "button", class: "bmPage", title: url, onclick: e => openBookmark(url, e) },
+        el("span", {}, title || url), el("span", { class: "mut" }, url)),
+      el("button", { type: "button", onclick: () => editBookmark(row, b) }, "Переименовать"),
+      el("button", { type: "button", onclick: () => send({ cmd: "bm_delete", url }) }, "Удалить"));
+    results.append(row);
+  }
+  $("bmEmpty").textContent = bookmarkError || (bookmarks.length ? "Ничего не найдено" : "Чтобы добавить страницу, нажмите ☆ или Cmd+D.");
+  $("bmEmpty").classList.toggle("hidden", results.childElementCount > 0);
+  fit();
+}
+
+function renderHome() {
+  $("tiles").replaceChildren();
+  $("homeEmpty").classList.toggle("hidden", bookmarks.length > 0);
+  if (bookmarkError) $("homeEmpty").textContent = bookmarkError;
+  for (const {title, url} of bookmarks) {
+    let host;
+    try { host = new URL(url).hostname.replace(/^www\./, ""); } catch { host = url; }
+    const hue = Array.from(host).reduce((h, c) => (h * 31 + c.codePointAt(0)) % 360, 0);
+    const letter = el("span", { class: "letter" }, (host[0] || "☆").toUpperCase());
+    letter.style.background = "hsla(" + hue + ",65%,55%,.19)";
+    $("tiles").append(el("button", { class: "tile", title: url, onclick: e => openBookmark(url, e) },
+      letter, el("span", {}, title || host), el("span", { class: "mut" }, host)));
+  }
 }
 
 // ---------- API для Rust ----------
 window.ui = {
-  setUrl(url) { if (document.activeElement !== $("addr")) $("addr").value = url; },
+  switchTab() {
+    $("saveBar").classList.add("hidden");
+    $("addr").blur();
+    togglePanel(null);
+  },
+  tabs(list, active) {
+    const current = list.find(t => t.id === active);
+    const switched = activeTab !== active;
+    activeTab = active;
+    home = !current.url;
+    $("blocked").classList.toggle("hidden", !blocked || (checking && home));
+    $("home").classList.toggle("hidden", !home);
+    $("bmBar").classList.toggle("hidden", home || !bookmarks.length);
+    $("star").disabled = home || !!bookmarkError;
+    if (switched || document.activeElement !== $("addr")) $("addr").value = current.url;
+    ui.setLoading(current.loading);
+    const strip = $("tabs");
+    const scroll = strip.scrollLeft;
+    strip.replaceChildren();
+    for (const {id, title, url, loading} of list) {
+      const label = title || url || "Главная";
+      strip.append(el("div", { class: id === active ? "tab active" : "tab" },
+        el("button", { class: "tabName", title: url || label, "aria-pressed": id === active,
+          onclick: () => send({cmd:"tab_select", id}) }, (loading ? "… " : "") + label),
+        el("button", { class:"tabClose", title:"Закрыть вкладку", onclick: () => send({cmd:"tab_close", id}) }, "×")));
+    }
+    strip.scrollLeft = scroll;
+    if (switched) strip.querySelector(".active").scrollIntoView({block:"nearest", inline:"nearest"});
+    fit();
+  },
+  setExit(exit) {
+    $("ip").textContent = exit ? exit.ip : checking ? "Проверяем подключение…" : "Не удалось определить IP";
+    let country = "";
+    if (exit && /^[A-Z]{2}$/.test(exit.country)) {
+      const code = exit.country;
+      const flag = String.fromCodePoint(...Array.from(code, c => c.charCodeAt(0) + 127397));
+      country = flag + " " + new Intl.DisplayNames(["ru"], {type:"region"}).of(code) + " · " + code;
+    }
+    $("country").textContent = country;
+  },
   focusAddr() { $("addr").focus(); $("addr").select(); },
   setLoading(on) { $("reload").textContent = on ? "✕" : "⟳"; $("reload").dataset.cmd = on ? "stop" : "reload"; },
   setProfile(name, proxyText, state) {
-    $("badgeText").textContent = name + " · " + proxyText;
+    $("badge").title = $("badgeText").textContent = name + " · " + proxyText;
     $("dot").className = "dot " + state; // ok | bad | direct
   },
-  setBlocked(why) {
+  setBlocked(why, pending = false) {
+    checking = pending;
     blocked = why !== null;
-    $("blocked").classList.toggle("hidden", !blocked);
+    $("blocked").classList.toggle("hidden", !blocked || (checking && home));
     if (blocked) $("blockedWhy").textContent = why;
     fit();
   },
@@ -230,15 +389,34 @@ window.ui = {
       ...identityFields("cur", current.identity));
     fit();
   },
+  showBookmarks() {
+    if ($("bmPanel").classList.contains("hidden")) togglePanel("bmPanel");
+    else $("bmSearch").focus();
+  },
+  bookmarkError(error) {
+    bookmarkError = "Не удалось прочитать закладки: " + error;
+    $("star").disabled = true;
+    $("star").title = bookmarkError;
+    renderHome();
+    renderBookmarks();
+  },
   bookmarks(list, current) {
-    const bar = $("bmBar"); bar.replaceChildren();
-    list.forEach((b, i) => {
-      bar.append(el("div", { class: "bm", title: b.url, onclick: () => send({ cmd: "bm_open", i }) },
-        el("span", {}, b.title),
-        el("button", { class: "x", title: "Удалить", onclick: (e) => { e.stopPropagation(); send({ cmd: "bm_delete", i }); } }, "✕")));
-    });
-    bar.classList.toggle("hidden", list.length === 0);
+    const bar = $("bmBar");
+    if (list.length !== bookmarks.length || list.some((b, i) => b.url !== bookmarks[i].url || b.title !== bookmarks[i].title)) {
+      bookmarks = list;
+      bar.replaceChildren();
+      for (const { title, url } of list) {
+        bar.append(el("div", { class: "bm" },
+          el("button", { class: "link", title: url, onclick: e => openBookmark(url, e) }, title || url),
+          el("button", { class: "x", title: "Удалить", onclick: () => send({ cmd: "bm_delete", url }) }, "✕")));
+      }
+      bar.classList.toggle("hidden", home || list.length === 0);
+      renderHome();
+      if (!$("bmPanel").classList.contains("hidden")) renderBookmarks();
+    }
     const on = list.some((b) => b.url === current);
+    $("star").title = on ? "Убрать закладку (Cmd+D)" : "Добавить закладку (Cmd+D)";
+    $("star").setAttribute("aria-pressed", String(on));
     $("star").textContent = on ? "★" : "☆"; $("star").classList.toggle("on", on);
     fit();
   },
@@ -254,16 +432,19 @@ $("addr").addEventListener("keydown", (e) => {
   if (e.key === "Escape") $("addr").blur();
 });
 $("addr").addEventListener("focus", () => setTimeout(() => $("addr").select(), 0));
+$("manage").onclick = () => ui.showBookmarks();
+$("btnBm").onclick = $("bmClose").onclick = () => togglePanel("bmPanel");
+$("bmSearch").oninput = renderBookmarks;
 $("btnPw").onclick = () => togglePanel("pwPanel");
 $("btnProf").onclick = $("badge").onclick = () => togglePanel("profPanel");
-$("blockedSettings").onclick = () => { $("profPanel").classList.remove("hidden"); send({ cmd: "prof_list" }); ui.setBlocked(null); };
+$("blockedSettings").onclick = () => { togglePanel(null); togglePanel("profPanel"); ui.setBlocked(null); };
 $("saveYes").onclick = () => { send({ cmd: "pw_save_yes" }); $("saveBar").classList.add("hidden"); fit(); };
 $("saveNo").onclick = () => { send({ cmd: "pw_save_no" }); $("saveBar").classList.add("hidden"); fit(); };
 $("toastClose").onclick = () => { $("toast").classList.add("hidden"); fit(); };
 $("openLauncher").onclick = () => send({ cmd: "open_launcher" });
 $("curApply").onclick = () => send({ cmd: "prof_apply", identity: readIdentity("cur") });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") { $("pwPanel").classList.add("hidden"); $("profPanel").classList.add("hidden"); fit(); }
+  if (e.key === "Escape") { togglePanel(null); }
 });
 send({ cmd: "ready" });
 </script>

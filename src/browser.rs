@@ -29,15 +29,18 @@ const GEOIP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 #[derive(Debug)]
 enum UserEvent {
     ToolbarIpc(String),
+    Page(usize, PageEvent),
+    NetStatus(Result<NetOk, String>),
+    Menu(String),
+    Activate,
+}
+
+#[derive(Debug)]
+enum PageEvent {
     ContentIpc { frame_url: String, body: String },
     PageLoad { started: bool, url: String },
     Title(String),
     OpenUrl(String),
-    /// Результат проверки сети: Ok(внешний IP, если проверялся) или причина блокировки.
-    NetStatus(Result<NetOk, String>),
-    Menu(String),
-    /// Лаунчер просит показать окно (профиль уже открыт).
-    Activate,
 }
 
 /// Сеть в порядке: каким прокси пользоваться WebKit и какой внешний IP.
@@ -55,13 +58,46 @@ enum NetState {
     Down(String),
 }
 
+struct Tab {
+    id: usize,
+    url: String, // Пустой адрес — локальная главная без сетевого WebView.
+    title: String,
+    loading: bool,
+    view: Option<WebView>,
+}
+
+impl Tab {
+    fn new(url: String) -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            url,
+            title: String::new(),
+            loading: false,
+            view: None,
+        }
+    }
+}
+
+/// Сохраняем выбранную вкладку или выбираем соседнюю при её закрытии.
+fn remove_tab(tabs: &mut Vec<Tab>, active: usize, index: usize) -> usize {
+    tabs.remove(index);
+    if tabs.is_empty() {
+        tabs.push(Tab::new(String::new()));
+    }
+    if index < active { active - 1 } else { active.min(tabs.len() - 1) }
+}
+
 struct App {
     window: Window,
     toolbar: WebView,
-    content: Option<WebView>,
+    tabs: Vec<Tab>,
+    active: usize,
+    #[cfg(target_os = "macos")]
+    store: std::cell::OnceCell<Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>>>,
     profile: Profile,
     passwords: PasswordStore,
-    bookmarks: Vec<Bookmark>,
+    bookmarks: Result<Vec<Bookmark>, String>,
     events: EventLoopProxy<UserEvent>,
     /// Разрешена ли сейчас навигация в контентном webview (false, когда прокси лежит).
     net_allowed: Arc<AtomicBool>,
@@ -74,8 +110,6 @@ struct App {
     tunnel: Arc<std::sync::Mutex<Option<Tunnel>>>,
     toolbar_h: f64,
     toolbar_full: bool,
-    last_url: String,
-    title: String,
     pending_cred: Option<(String, Credential)>,
     /// Блокировка профиля; отпускается перед перезапуском окна.
     lock: Option<ProfileLock>,
@@ -164,11 +198,12 @@ fn start_net_guard(
                     Err(e)
                 }
                 Ok(via) => {
-                    if let Some(cc) = &country
-                        && (forced || Instant::now() >= next_geo || geo_via.as_ref() != Some(&via))
-                    {
-                        geo = geoip::verify(&via, cc).map(Some);
-                        let wait = if geo.is_ok() { GEOIP_RECHECK_INTERVAL } else { GEOIP_RETRY_INTERVAL };
+                    if forced || Instant::now() >= next_geo || geo_via.as_ref() != Some(&via) {
+                        geo = match &country {
+                            Some(cc) => geoip::verify(&via, cc).map(Some),
+                            None => Ok(geoip::lookup(&via).ok()),
+                        };
+                        let wait = if matches!(geo, Ok(Some(_))) { GEOIP_RECHECK_INTERVAL } else { GEOIP_RETRY_INTERVAL };
                         next_geo = Instant::now() + wait;
                         geo_via = Some(via.clone());
                     }
@@ -219,7 +254,7 @@ impl App {
             position: LogicalPosition::new(0.0, 0.0).into(),
             size: LogicalSize::new(w, th).into(),
         });
-        if let Some(c) = &self.content {
+        if let Some(c) = &self.tabs[self.active].view {
             let _ = c.set_bounds(self.content_rect());
         }
     }
@@ -267,50 +302,65 @@ impl App {
             }),
             NetState::Down(e) => json!(e),
         };
-        self.ui(format!("ui.setBlocked({why})"));
+        self.ui(format!("ui.setBlocked({why}, {})", self.net == NetState::Checking));
         self.push_profile_badge();
+        let exit = self.exit_info.as_ref().map(|x| json!({"ip":x.ip,"country":x.country}));
+        self.ui(format!("ui.setExit({})", js(exit)));
     }
 
     fn push_bookmarks(&self) {
-        self.ui(format!(
-            "ui.bookmarks({}, {})",
-            js(&self.bookmarks),
-            js(&self.last_url)
-        ));
+        match &self.bookmarks {
+            Ok(list) => self.ui(format!("ui.bookmarks({}, {})", js(list), js(&self.tabs[self.active].url))),
+            Err(e) => self.ui(format!("ui.bookmarkError({})", js(e))),
+        }
+    }
+
+    fn update_bookmarks(&mut self, change: impl FnOnce(&mut Vec<Bookmark>)) {
+        let Ok(mut next) = self.bookmarks.clone() else {
+            self.push_bookmarks();
+            return;
+        };
+        change(&mut next);
+        match self.profile.save_bookmarks(&next) {
+            Ok(()) => {
+                self.bookmarks = Ok(next);
+                self.push_bookmarks();
+            }
+            Err(e) => self.toast(&format!("Не удалось сохранить закладки: {e}"), true),
+        }
     }
 
     fn save_session(&self) {
         let (w, h) = self.sizes();
         let s = Session {
-            url: self.last_url.starts_with("http").then(|| self.last_url.clone()),
+            url: self.tabs[self.active].url.starts_with("http").then(|| self.tabs[self.active].url.clone()),
             width: Some(w),
             height: Some(h),
         };
         let _ = self.profile.save_session(&s);
     }
 
-    fn build_content(&self, url: &str) -> wry::Result<WebView> {
+    fn build_content(&self, id: usize, url: &str) -> wry::Result<WebView> {
         let ev = self.events.clone();
         let ipc = move |req: wry::http::Request<String>| {
             let frame_url = req.uri().to_string();
-            let _ = ev.send_event(UserEvent::ContentIpc {
+            let _ = ev.send_event(UserEvent::Page(id, PageEvent::ContentIpc {
                 frame_url,
                 body: req.into_body(),
-            });
+            }));
         };
         let ev = self.events.clone();
         let on_load = move |e: PageLoadEvent, url: String| {
             let started = matches!(e, PageLoadEvent::Started);
-            let _ = ev.send_event(UserEvent::PageLoad { started, url });
+            let _ = ev.send_event(UserEvent::Page(id, PageEvent::PageLoad { started, url }));
         };
         let ev = self.events.clone();
         let on_title = move |t: String| {
-            let _ = ev.send_event(UserEvent::Title(t));
+            let _ = ev.send_event(UserEvent::Page(id, PageEvent::Title(t)));
         };
         let ev = self.events.clone();
         let on_new_window = move |url: String, _f| {
-            // Без вкладок: target=_blank и window.open открываются в этом же окне.
-            let _ = ev.send_event(UserEvent::OpenUrl(url));
+            let _ = ev.send_event(UserEvent::Page(id, PageEvent::OpenUrl(url)));
             NewWindowResponse::Deny
         };
         let allowed = self.net_allowed.clone();
@@ -350,8 +400,14 @@ impl App {
         #[cfg(target_os = "macos")]
         {
             use wry::{WebViewBuilderExtDarwin, WebViewBuilderExtMacos};
-            match crate::macos::webview_config_in(&self.profile.web_dir()) {
-                Some(config) => b = b.with_webview_configuration(config),
+            match self.store.get_or_init(|| crate::macos::web_store_in(&self.profile.web_dir())) {
+                // SAFETY: конфигурацию и хранилище создаём на главном потоке.
+                Some(store) => unsafe {
+                    // Общее хранилище профиля, отдельные скрипты и IPC каждой вкладки.
+                    let config = objc2_web_kit::WKWebViewConfiguration::new(objc2::MainThreadMarker::new().unwrap());
+                    config.setWebsiteDataStore(store);
+                    b = b.with_webview_configuration(config);
+                }
                 None => {
                     eprintln!("WebKit не поддерживает свою папку данных — хранилище в ~/Library/WebKit");
                     b = b.with_data_store_identifier(self.profile.store_identifier());
@@ -380,7 +436,7 @@ impl App {
     }
 
     fn update_title(&self) {
-        let t = Self::window_title(&self.profile, self.exit_info.as_ref(), &self.title);
+        let t = Self::window_title(&self.profile, self.exit_info.as_ref(), &self.tabs[self.active].title);
         self.window.set_title(&t);
     }
 
@@ -388,63 +444,116 @@ impl App {
         self.profile.user_agent.clone().unwrap_or_else(chrome::user_agent)
     }
 
-    /// Выгружает страницу полностью — никакой сетевой активности, пока прокси лежит.
+    fn push_tabs(&self) {
+        let tabs: Vec<_> = self.tabs.iter().map(|t| {
+            json!({"id": t.id, "url": t.url, "title": t.title, "loading": t.loading})
+        }).collect();
+        self.ui(format!("ui.tabs({}, {})", js(tabs), self.tabs[self.active].id));
+        self.update_title();
+    }
+
+    fn show_active(&mut self) {
+        self.pending_cred = None;
+        self.ui("ui.switchTab()".into());
+        self.ensure_content();
+        if let Some(view) = &self.tabs[self.active].view {
+            let _ = view.set_bounds(self.content_rect());
+            let _ = view.set_visible(true);
+            let _ = view.focus();
+        } else {
+            let _ = self.toolbar.focus();
+        }
+        self.push_tabs();
+        self.push_bookmarks();
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if index == self.active { return; }
+        if let Some(view) = &self.tabs[self.active].view {
+            let _ = view.set_visible(false);
+        }
+        self.active = index;
+        self.show_active();
+    }
+
+    fn new_tab(&mut self, url: String) {
+        let home = url.is_empty();
+        self.tabs.push(Tab::new(url));
+        self.select_tab(self.tabs.len() - 1);
+        if home { self.ui("ui.focusAddr()".into()); }
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        let was_active = index == self.active;
+        self.active = remove_tab(&mut self.tabs, self.active, index);
+        if was_active {
+            self.show_active();
+        } else {
+            self.push_tabs();
+        }
+    }
+
     fn kill_content(&mut self) {
         self.net_allowed.store(false, Ordering::SeqCst);
-        if let Some(c) = self.content.take() {
-            if let Ok(u) = c.url()
-                && u.starts_with("http")
-            {
-                self.last_url = u;
+        for tab in &mut self.tabs {
+            if let Some(view) = tab.view.take() {
+                if let Ok(url) = view.url() && origin_of(&url).is_some() {
+                    tab.url = url;
+                }
+                let _ = view.load_url("about:blank");
+                // Поздние события старого WebView не попадут в новую страницу.
+                *tab = Tab::new(std::mem::take(&mut tab.url));
             }
-            let _ = c.load_url("about:blank");
-            drop(c);
         }
-        self.ui("ui.setLoading(false)".into());
+        self.pending_cred = None;
+        self.ui("ui.switchTab()".into());
+        self.push_tabs();
     }
 
     fn ensure_content(&mut self) {
-        if self.content.is_some() || self.net != NetState::Ok {
+        let tab = &self.tabs[self.active];
+        if tab.view.is_some() || tab.url.is_empty() || self.net != NetState::Ok {
             return;
         }
         self.net_allowed.store(true, Ordering::SeqCst);
-        match self.build_content(&self.last_url.clone()) {
+        match self.build_content(tab.id, &tab.url) {
             Ok(c) => {
                 let _ = c.focus();
-                self.content = Some(c);
+                self.tabs[self.active].view = Some(c);
             }
             Err(e) => self.toast(&format!("не удалось создать webview: {e}"), true),
         }
     }
 
     fn set_net(&mut self, state: NetState) {
-        if self.net == state {
-            return;
-        }
+        if self.net == state { return; }
         self.net = state;
         match self.net {
             NetState::Ok => self.ensure_content(),
-            _ => self.kill_content(),
+            _ => {
+                self.exit_info = None;
+                self.kill_content();
+            }
         }
         self.push_net_state();
     }
 
     fn navigate(&mut self, url: String) {
-        if url.is_empty() {
-            return;
+        if url.is_empty() || matches!(self.net, NetState::Down(_)) { return; }
+        let tab = &mut self.tabs[self.active];
+        tab.url = url;
+        tab.title.clear();
+        if let Some(view) = &tab.view {
+            let _ = view.load_url(&tab.url);
+        } else {
+            self.ensure_content();
         }
-        self.last_url = url.clone();
-        self.ui(format!("ui.setUrl({})", js(&url)));
-        match &self.content {
-            Some(c) => {
-                let _ = c.load_url(&url);
-            }
-            None => self.toast("Сеть заблокирована: прокси профиля недоступен", true),
-        }
+        self.push_tabs();
+        self.push_bookmarks();
     }
 
     fn content_eval(&self, script: &str) {
-        if let Some(c) = &self.content {
+        if let Some(c) = &self.tabs[self.active].view {
             let _ = c.evaluate_script(script);
         }
     }
@@ -475,12 +584,11 @@ impl App {
             return;
         };
         let s = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let idx = msg.get("i").and_then(Value::as_u64).map(|i| i as usize);
         match s("cmd").as_str() {
             "ready" => {
                 self.push_net_state();
                 self.push_bookmarks();
-                self.ui(format!("ui.setUrl({})", js(&self.last_url)));
+                self.push_tabs();
             }
             "height" => {
                 let h = msg.get("h").and_then(Value::as_f64).unwrap_or(TOOLBAR_HEIGHT);
@@ -489,13 +597,26 @@ impl App {
                 self.layout();
             }
             "go" => self.navigate(normalize_input(&s("input"))),
-            "home" => self.navigate(self.profile.home.clone()),
+            "home" => {
+                self.tabs[self.active] = Tab::new(String::new());
+                self.show_active();
+            }
+            "tab_new" => self.new_tab(String::new()),
+            "tab_select" | "tab_close" => {
+                if let Some(id) = msg["id"].as_u64()
+                    && let Some(i) = self.tabs.iter().position(|t| t.id == id as usize)
+                {
+                    if msg["cmd"] == "tab_select" { self.select_tab(i); } else { self.close_tab(i); }
+                }
+            }
             "back" => self.content_eval("history.back()"),
             "forward" => self.content_eval("history.forward()"),
             "stop" => self.content_eval("window.stop()"),
             "reload" => {
-                if let Some(c) = &self.content {
+                if let Some(c) = &self.tabs[self.active].view {
                     let _ = c.reload();
+                } else if let Some(tx) = &self.recheck {
+                    let _ = tx.send(());
                 }
             }
             "recheck" => {
@@ -506,31 +627,40 @@ impl App {
 
             // ---- закладки ----
             "bm_toggle" => {
-                let url = self.last_url.clone();
-                if !url.starts_with("http") {
+                let Some(url) = self.tabs[self.active].view.as_ref().and_then(|c| c.url().ok())
+                    .filter(|u| origin_of(u).is_some()) else {
+                    self.toast("В закладки можно добавить открытую страницу HTTP или HTTPS", true);
                     return;
-                }
-                if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
-                    self.bookmarks.remove(pos);
-                } else {
-                    let title = if self.title.trim().is_empty() { url.clone() } else { self.title.clone() };
-                    self.bookmarks.push(Bookmark { title, url });
-                }
-                if let Err(e) = self.profile.save_bookmarks(&self.bookmarks) {
-                    self.toast(&format!("Не удалось сохранить закладки: {e}"), true);
-                }
-                self.push_bookmarks();
+                };
+                let title = self.tabs[self.active].title.trim().to_owned();
+                self.tabs[self.active].url = url.clone();
+                self.update_bookmarks(|list| {
+                    if let Some(i) = list.iter().position(|b| b.url == url) {
+                        list.remove(i);
+                    } else {
+                        let title = if title.is_empty() { url.clone() } else { title };
+                        list.push(Bookmark { title, url });
+                    }
+                });
             }
-            "bm_open" => {
-                if let Some(b) = idx.and_then(|i| self.bookmarks.get(i)) {
-                    self.navigate(b.url.clone());
-                }
-            }
-            "bm_delete" => {
-                if let Some(i) = idx.filter(|&i| i < self.bookmarks.len()) {
-                    self.bookmarks.remove(i);
-                    let _ = self.profile.save_bookmarks(&self.bookmarks);
-                    self.push_bookmarks();
+            "bm_open" | "bm_delete" | "bm_rename" => {
+                let url = s("url");
+                let Some(i) = self.bookmarks.as_ref().ok()
+                    .and_then(|list| list.iter().position(|b| b.url == url)) else {
+                    return;
+                };
+                match s("cmd").as_str() {
+                    "bm_open" if origin_of(&url).is_some() => {
+                        if msg["newTab"] == true { self.new_tab(url); } else { self.navigate(url); }
+                    }
+                    "bm_open" => self.toast("Закладка должна вести на HTTP или HTTPS", true),
+                    "bm_delete" => self.update_bookmarks(|list| { list.remove(i); }),
+                    _ => {
+                        let title = s("title").trim().to_owned();
+                        if !title.is_empty() {
+                            self.update_bookmarks(|list| list[i].title = title);
+                        }
+                    }
                 }
             }
 
@@ -595,11 +725,11 @@ impl App {
         }
     }
 
-    fn on_content(&mut self, frame_url: &str, body: &str) {
+    fn on_content(&mut self, i: usize, frame_url: &str, body: &str) {
         let Ok(msg) = serde_json::from_str::<Value>(body) else {
             return;
         };
-        let Some(content) = &self.content else { return };
+        let Some(content) = &self.tabs[i].view else { return };
         // Origin берём из URL фрейма, приславшего сообщение (его задаёт WebKit, а не
         // страница), и требуем совпадения с документом верхнего уровня —
         // так iframe чужого сайта не сможет выманить пароль.
@@ -612,7 +742,7 @@ impl App {
             return;
         }
         match msg.get("t").and_then(Value::as_str) {
-            Some("cred") => {
+            Some("cred") if i == self.active => {
                 let cred = Credential {
                     username: msg["u"].as_str().unwrap_or("").to_string(),
                     password: msg["p"].as_str().unwrap_or("").to_string(),
@@ -633,9 +763,9 @@ impl App {
                 }
             }
             Some("loc") => {
-                self.last_url = page_url;
-                self.push_bookmarks();
-                self.ui(format!("ui.setUrl({})", js(&self.last_url)));
+                self.tabs[i].url = page_url;
+                if i == self.active { self.push_bookmarks(); }
+                self.push_tabs();
             }
             _ => {}
         }
@@ -647,22 +777,27 @@ impl App {
         }
         match ev {
             UserEvent::ToolbarIpc(body) => self.on_toolbar(&body),
-            UserEvent::ContentIpc { frame_url, body } => self.on_content(&frame_url, &body),
-            UserEvent::PageLoad { started, url } => {
-                if url.starts_with("http") {
-                    self.last_url = url.clone();
-                }
-                self.ui(format!("ui.setUrl({}); ui.setLoading({started})", js(&url)));
-                if !started {
-                    self.push_bookmarks();
-                    self.save_session(); // сессия пишется после каждой загрузки — переживёт и сбой
+            UserEvent::Page(id, event) => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == id && t.view.is_some()) else { return };
+                match event {
+                    PageEvent::ContentIpc { frame_url, body } => self.on_content(i, &frame_url, &body),
+                    PageEvent::PageLoad { started, url } => {
+                        self.tabs[i].url = url;
+                        self.tabs[i].loading = started;
+                        self.push_tabs();
+                        if i == self.active {
+                            self.push_bookmarks();
+                            if !started { self.save_session(); }
+                        }
+                    }
+                    PageEvent::Title(t) => {
+                        self.tabs[i].title = t;
+                        self.push_tabs();
+                    }
+                    PageEvent::OpenUrl(url) if origin_of(&url).is_some() => self.new_tab(url),
+                    PageEvent::OpenUrl(_) => {}
                 }
             }
-            UserEvent::Title(t) => {
-                self.title = t.clone();
-                self.update_title();
-            }
-            UserEvent::OpenUrl(url) => self.navigate(url),
             UserEvent::Activate => {
                 self.window.set_minimized(false);
                 self.window.set_visible(true);
@@ -677,7 +812,7 @@ impl App {
                         // Туннель переподнялся на другом порту — webview пересоздаётся
                         // (прокси WebKit задаётся только при создании).
                         self.effective_proxy = Some(ok.proxy.clone());
-                        if self.content.is_some() {
+                        if self.tabs.iter().any(|t| t.view.is_some()) {
                             self.kill_content();
                             self.ensure_content();
                         }
@@ -688,14 +823,22 @@ impl App {
                     Err(e) => NetState::Down(e),
                 });
                 if changed_ip {
-                    self.push_profile_badge();
+                    self.push_net_state();
                     self.update_title();
                 }
             }
             UserEvent::Menu(id) => match id.as_str() {
+                "tab_new" => self.new_tab(String::new()),
+                "tab_close" => self.close_tab(self.active),
+                "tab_prev" => self.select_tab((self.active + self.tabs.len() - 1) % self.tabs.len()),
+                "tab_next" => self.select_tab((self.active + 1) % self.tabs.len()),
                 "focus_addr" => {
                     let _ = self.toolbar.focus();
                     self.ui("ui.focusAddr()".into());
+                }
+                "bookmarks" => {
+                    let _ = self.toolbar.focus();
+                    self.ui("ui.showBookmarks()".into());
                 }
                 "bookmark" => self.on_toolbar(r#"{"cmd":"bm_toggle"}"#),
                 "reload" => self.on_toolbar(r#"{"cmd":"reload"}"#),
@@ -799,7 +942,6 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
             .expect("не удалось создать панель")
     };
 
-    // При открытии окна — домашняя страница (myip.com: видно IP и страну выхода).
     // Запросы лаунчера «показать окно» (кнопка «Открыть» у уже открытого профиля).
     {
         let ev = events.clone();
@@ -815,11 +957,13 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         });
     }
 
-    let start_url = url.unwrap_or_else(|| profile.home.clone());
     let mut app = App {
         window,
         toolbar,
-        content: None,
+        tabs: vec![Tab::new(url.unwrap_or_default())],
+        active: 0,
+        #[cfg(target_os = "macos")]
+        store: std::cell::OnceCell::new(),
         passwords: PasswordStore::open(&profile),
         bookmarks: profile.load_bookmarks(),
         events: events.clone(),
@@ -831,8 +975,6 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         tunnel: Arc::new(std::sync::Mutex::new(None)),
         toolbar_h: TOOLBAR_HEIGHT,
         toolbar_full: false,
-        last_url: start_url,
-        title: String::new(),
         pending_cred: None,
         lock: Some(lock),
         profile,
@@ -872,4 +1014,26 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_tabs_keeps_selection_and_returns_to_home() {
+        let mut tabs: Vec<_> = ["a", "b", "c", "d"].into_iter().map(|u| Tab::new(u.into())).collect();
+        let selected = tabs[1].id;
+        let mut active = remove_tab(&mut tabs, 1, 0);
+        assert_eq!(tabs[active].id, selected);
+        active = remove_tab(&mut tabs, active, 2);
+        assert_eq!(tabs[active].id, selected);
+        active = remove_tab(&mut tabs, active, 0);
+        assert_eq!(tabs[active].url, "c");
+        let previous = tabs[active].id;
+        active = remove_tab(&mut tabs, active, 0);
+        assert_eq!(tabs.len(), 1);
+        assert_ne!(tabs[active].id, previous);
+        assert!(tabs[active].url.is_empty() && tabs[active].view.is_none());
+    }
 }

@@ -74,12 +74,12 @@ pub fn custom_store_supported() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub fn webview_config_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+pub fn web_store_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>> {
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{MainThreadMarker, msg_send};
     use objc2_foundation::{NSString, NSURL};
-    use objc2_web_kit::{WKWebViewConfiguration, WKWebsiteDataStore};
+    use objc2_web_kit::WKWebsiteDataStore;
 
     let mtm = MainThreadMarker::new()?;
     if !custom_store_supported() {
@@ -99,8 +99,6 @@ pub fn webview_config_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<ob
         if !store.isPersistent() {
             return None;
         }
-        let config = WKWebViewConfiguration::new(mtm);
-        config.setWebsiteDataStore(&store);
-        Some(config)
+        Some(store)
     }
 }
