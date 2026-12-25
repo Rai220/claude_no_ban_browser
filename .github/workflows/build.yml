@@ -23,8 +23,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
   bundle:
     name: Сборка minibrowser.app (universal)
@@ -39,8 +39,8 @@ jobs:
 
       - name: Сборка под Apple Silicon и Intel
         run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
 
       - name: Универсальный бинарник и .app
         run: |
@@ -51,6 +51,8 @@ jobs:
             -output target/release/minibrowser
           lipo -info target/release/minibrowser
           SKIP_BUILD=1 ./scripts/bundle.sh
+          lipo -verify_arch arm64 x86_64 target/release/minibrowser.app/Contents/MacOS/minibrowser
+          codesign --verify --deep --strict target/release/minibrowser.app
 
       - name: Архив
         id: pack
@@ -92,4 +94,4 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "minibrowser ${GITHUB_REF_NAME}" \
             --generate-notes \
-            --notes "Сборка для macOS 14+ (Apple Silicon и Intel). Приложение подписано ad-hoc, без нотаризации: после распаковки выполните \`xattr -dr com.apple.quarantine minibrowser.app\` или откройте через правый клик → «Открыть»."
+            --notes "Скачайте ZIP для macOS 14+ (Apple Silicon и Intel). Рядом с архивом лежит контрольная сумма SHA-256. Приложение подписано ad-hoc и не проходило нотаризацию Apple. [Установка и настройка первого профиля](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/README.md#установка)."

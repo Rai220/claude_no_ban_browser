@@ -1,6 +1,32 @@
 /target
 .DS_Store
-# ключи и секреты не коммитятся
+
+# Локальные настройки и ключи
+.env
+.env.*
+.ssh/
+id_rsa*
+id_dsa*
+id_ed25519*
+id_ecdsa*
+known_hosts*
+authorized_keys
 *.pem
 *.key
-.env
+*.pub
+*.p12
+*.pfx
+*.ppk
+*.log
+
+# Данные приложения, если MINIBROWSER_HOME находится в рабочем дереве
+profiles/
+tunnels/
+vault.bin
+vault.lock
+vault.tmp*
+profile.json
+bookmarks.json
+session.json
+*.json.tmp
+*.binarycookies

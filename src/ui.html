@@ -32,6 +32,11 @@
   .form { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
   .hidden { display:none !important; }
   #blocked { position:fixed; inset:80px 0 0 0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; text-align:center; padding:24px; background:var(--bg); }
+  #retryStatus { min-height:18px; display:grid; place-items:center; }
+  #retryTrack { width:min(280px, 70vw); height:5px; overflow:hidden; border-radius:6px; background:var(--line); }
+  #retryTrack::before { content:""; display:block; background:var(--acc); width:40%; height:100%; border-radius:inherit; animation:checking 1s ease-in-out infinite alternate; }
+  @keyframes checking { to { transform:translateX(150%); } }
+  @media (prefers-reduced-motion: reduce) { #retryTrack::before { animation:none; width:100%; } }
   #blocked .big { font-size:20px; font-weight:600; color:var(--bad); }
   #bmBar { display:flex; gap:4px; padding:0 8px 6px; overflow-x:auto; }
   .bm { flex:none; display:flex; align-items:center; max-width:180px; border-radius:6px; padding:2px 4px 2px 8px; cursor:pointer; }
@@ -147,7 +152,11 @@
   <div class="big">Сеть заблокирована</div>
   <div id="blockedWhy"></div>
   <div class="mut">Пока прокси не отвечает или внешний IP не в стране профиля, страницы не загружаются — прямого соединения нет. Проверка повторяется автоматически.</div>
-  <div><button class="pri" data-cmd="recheck">Проверить сейчас</button> <button id="blockedSettings">Настройки прокси</button></div>
+  <div id="retryStatus" class="mut">
+    <div id="retryTrack" class="hidden" role="progressbar" aria-label="Проверка подключения"></div>
+    <span id="retryResult" role="status"></span>
+  </div>
+  <div><button class="pri" id="retry">Проверить сейчас</button> <button id="blockedSettings">Настройки прокси</button></div>
 </div>
 
 <script>
@@ -347,7 +356,14 @@ window.ui = {
     $("badge").title = $("badgeText").textContent = name + " · " + proxyText;
     $("dot").className = "dot " + state; // ok | bad | direct
   },
+  finishRecheck(error) {
+    $("retryTrack").classList.add("hidden");
+    $("retry").disabled = false;
+    $("retry").textContent = "Проверить сейчас";
+    $("retryResult").textContent = error || (blocked ? "Проверено в " + new Date().toLocaleTimeString("ru-RU") : "");
+  },
   setBlocked(why, pending = false) {
+    if (why === null) $("retryResult").textContent = "";
     checking = pending;
     blocked = why !== null;
     $("blocked").classList.toggle("hidden", !blocked || (checking && home));
@@ -437,6 +453,13 @@ $("btnBm").onclick = $("bmClose").onclick = () => togglePanel("bmPanel");
 $("bmSearch").oninput = renderBookmarks;
 $("btnPw").onclick = () => togglePanel("pwPanel");
 $("btnProf").onclick = $("badge").onclick = () => togglePanel("profPanel");
+$("retry").onclick = () => {
+  $("retry").disabled = true;
+  $("retry").textContent = "Проверяем…";
+  $("retryResult").textContent = "";
+  $("retryTrack").classList.remove("hidden");
+  send({ cmd: "recheck" });
+};
 $("blockedSettings").onclick = () => { togglePanel(null); togglePanel("profPanel"); ui.setBlocked(null); };
 $("saveYes").onclick = () => { send({ cmd: "pw_save_yes" }); $("saveBar").classList.add("hidden"); fit(); };
 $("saveNo").onclick = () => { send({ cmd: "pw_save_no" }); $("saveBar").classList.add("hidden"); fit(); };

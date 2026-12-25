@@ -102,3 +102,8 @@ pub fn web_store_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_w
         Some(store)
     }
 }
+
+#[cfg(target_os = "macos")]
+mod popup;
+#[cfg(target_os = "macos")]
+pub use popup::PopupDelegate;

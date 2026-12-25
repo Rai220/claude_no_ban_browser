@@ -1,24 +1,26 @@
 //! Окно профиля: панель (адрес, закладки, пароли, настройки) и страница.
 
+mod pages;
+
 use crate::identity::{self, Identity};
 use crate::passwords::{Credential, PasswordStore};
 use crate::profile::{Bookmark, Profile, ProfileLock, Session};
 use crate::proxy::ProxySettings;
 use crate::tunnel::Tunnel;
-use crate::{ENV_IDENTITY, chrome, geoip, js, menu, spawn_launcher, spawn_profile};
+use crate::{ENV_IDENTITY, geoip, js, menu, spawn_launcher, spawn_profile};
 use serde_json::{Value, json};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Window, WindowBuilder};
+use tao::window::WindowBuilder;
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, Rect, WebView, WebViewBuilder};
 
 const UI_HTML: &str = include_str!("ui.html");
-const INJECT_JS: &str = include_str!("inject.js");
 const TOOLBAR_HEIGHT: f64 = 44.0;
 const PROXY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Как часто перепроверять страну внешнего IP (у ротируемых прокси IP меняется).
@@ -26,20 +28,60 @@ const GEOIP_RECHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Пауза между повторами, если страна не совпала или сервис не ответил.
 const GEOIP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CheckTrigger {
+    Timer,
+    Reload,
+    RetryButton,
+}
+
 enum UserEvent {
     ToolbarIpc(String),
     Page(usize, PageEvent),
-    NetStatus(Result<NetOk, String>),
+    #[cfg(target_os = "macos")]
+    PopupReady(usize),
+    NetStatus(CheckTrigger, Result<NetOk, String>),
     Menu(String),
     Activate,
 }
 
-#[derive(Debug)]
+// URL возврата, заголовки страниц и IPC могут содержать коды входа или пароли.
+impl std::fmt::Debug for UserEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ToolbarIpc(_) => f.write_str("ToolbarIpc"),
+            Self::Page(id, event) => {
+                let kind = match event {
+                    PageEvent::ContentIpc { .. } => "ContentIpc",
+                    PageEvent::PageLoad { started: true, .. } => "Started",
+                    PageEvent::PageLoad { .. } => "Finished",
+                    PageEvent::Title(_) => "Title",
+                    #[cfg(target_os = "macos")]
+                    PageEvent::Close => "Close",
+                    #[cfg(not(target_os = "macos"))]
+                    PageEvent::OpenUrl(_) => "OpenUrl",
+                };
+                write!(f, "Page({id}, {kind})")
+            }
+            #[cfg(target_os = "macos")]
+            Self::PopupReady(id) => write!(f, "PopupReady({id})"),
+            Self::NetStatus(trigger, status) => {
+                let state = if status.is_ok() { "ok" } else { "blocked" };
+                write!(f, "NetStatus({trigger:?}, {state})")
+            }
+            Self::Menu(id) => write!(f, "Menu({id})"),
+            Self::Activate => f.write_str("Activate"),
+        }
+    }
+}
+
 enum PageEvent {
     ContentIpc { frame_url: String, body: String },
     PageLoad { started: bool, url: String },
     Title(String),
+    #[cfg(target_os = "macos")]
+    Close,
+    #[cfg(not(target_os = "macos"))]
     OpenUrl(String),
 }
 
@@ -64,6 +106,9 @@ struct Tab {
     title: String,
     loading: bool,
     view: Option<WebView>,
+    opener: Option<usize>,
+    #[cfg(target_os = "macos")]
+    close_delegate: Option<objc2::rc::Retained<crate::macos::PopupDelegate>>,
 }
 
 impl Tab {
@@ -75,13 +120,22 @@ impl Tab {
             title: String::new(),
             loading: false,
             view: None,
+            opener: None,
+            #[cfg(target_os = "macos")]
+            close_delegate: None,
         }
     }
 }
 
 /// Сохраняем выбранную вкладку или выбираем соседнюю при её закрытии.
 fn remove_tab(tabs: &mut Vec<Tab>, active: usize, index: usize) -> usize {
-    tabs.remove(index);
+    let closed = tabs.remove(index);
+    if active == index
+        && let Some(opener) = closed.opener
+        && let Some(i) = tabs.iter().position(|t| t.id == opener)
+    {
+        return i;
+    }
     if tabs.is_empty() {
         tabs.push(Tab::new(String::new()));
     }
@@ -89,20 +143,15 @@ fn remove_tab(tabs: &mut Vec<Tab>, active: usize, index: usize) -> usize {
 }
 
 struct App {
-    window: Window,
+    pages: Rc<pages::Pages>,
     toolbar: WebView,
     tabs: Vec<Tab>,
     active: usize,
-    #[cfg(target_os = "macos")]
-    store: std::cell::OnceCell<Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>>>,
     profile: Profile,
     passwords: PasswordStore,
     bookmarks: Result<Vec<Bookmark>, String>,
-    events: EventLoopProxy<UserEvent>,
-    /// Разрешена ли сейчас навигация в контентном webview (false, когда прокси лежит).
-    net_allowed: Arc<AtomicBool>,
     net: NetState,
-    recheck: Option<mpsc::Sender<()>>,
+    recheck: Option<mpsc::Sender<CheckTrigger>>,
     exit_info: Option<geoip::ExitInfo>,
     /// Прокси, с которым создан/создаётся контентный webview.
     effective_proxy: Option<ProxySettings>,
@@ -166,15 +215,15 @@ fn start_net_guard(
     country: Option<String>,
     tunnel: Arc<std::sync::Mutex<Option<Tunnel>>>,
     events: EventLoopProxy<UserEvent>,
-) -> mpsc::Sender<()> {
+) -> mpsc::Sender<CheckTrigger> {
     use std::time::Instant;
-    let (tx, rx) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel::<CheckTrigger>();
     std::thread::spawn(move || {
         // Результат последней проверки IP, время следующей и прокси, через который проверяли.
         let mut geo: Result<Option<geoip::ExitInfo>, String> = Ok(None);
         let mut next_geo = Instant::now();
         let mut geo_via: Option<ProxySettings> = None;
-        let mut forced = false;
+        let mut trigger = CheckTrigger::Timer;
         loop {
             // 1. Путь до сети: SSH-туннель (поднять/проверить/переподнять) или прокси.
             let path: Result<ProxySettings, String> = if proxy.is_ssh() {
@@ -198,7 +247,7 @@ fn start_net_guard(
                     Err(e)
                 }
                 Ok(via) => {
-                    if forced || Instant::now() >= next_geo || geo_via.as_ref() != Some(&via) {
+                    if trigger != CheckTrigger::Timer || Instant::now() >= next_geo || geo_via.as_ref() != Some(&via) {
                         geo = match &country {
                             Some(cc) => geoip::verify(&via, cc).map(Some),
                             None => Ok(geoip::lookup(&via).ok()),
@@ -210,12 +259,12 @@ fn start_net_guard(
                     geo.clone().map(|exit| NetOk { proxy: via, exit })
                 }
             };
-            if events.send_event(UserEvent::NetStatus(status)).is_err() {
+            if events.send_event(UserEvent::NetStatus(trigger, status)).is_err() {
                 return; // цикл событий завершён
             }
-            forced = match rx.recv_timeout(PROXY_CHECK_INTERVAL) {
-                Ok(()) => true,
-                Err(mpsc::RecvTimeoutError::Timeout) => false,
+            trigger = match rx.recv_timeout(PROXY_CHECK_INTERVAL) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) => CheckTrigger::Timer,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             };
         }
@@ -231,10 +280,10 @@ fn parse_json<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
 
 impl App {
     fn sizes(&self) -> (f64, f64) {
-        let s = self
+        let s = self.pages
             .window
             .inner_size()
-            .to_logical::<f64>(self.window.scale_factor());
+            .to_logical::<f64>(self.pages.window.scale_factor());
         (s.width, s.height)
     }
 
@@ -333,91 +382,10 @@ impl App {
     fn save_session(&self) {
         let (w, h) = self.sizes();
         let s = Session {
-            url: self.tabs[self.active].url.starts_with("http").then(|| self.tabs[self.active].url.clone()),
             width: Some(w),
             height: Some(h),
         };
         let _ = self.profile.save_session(&s);
-    }
-
-    fn build_content(&self, id: usize, url: &str) -> wry::Result<WebView> {
-        let ev = self.events.clone();
-        let ipc = move |req: wry::http::Request<String>| {
-            let frame_url = req.uri().to_string();
-            let _ = ev.send_event(UserEvent::Page(id, PageEvent::ContentIpc {
-                frame_url,
-                body: req.into_body(),
-            }));
-        };
-        let ev = self.events.clone();
-        let on_load = move |e: PageLoadEvent, url: String| {
-            let started = matches!(e, PageLoadEvent::Started);
-            let _ = ev.send_event(UserEvent::Page(id, PageEvent::PageLoad { started, url }));
-        };
-        let ev = self.events.clone();
-        let on_title = move |t: String| {
-            let _ = ev.send_event(UserEvent::Page(id, PageEvent::Title(t)));
-        };
-        let ev = self.events.clone();
-        let on_new_window = move |url: String, _f| {
-            let _ = ev.send_event(UserEvent::Page(id, PageEvent::OpenUrl(url)));
-            NewWindowResponse::Deny
-        };
-        let allowed = self.net_allowed.clone();
-        let on_navigate = move |url: String| {
-            let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
-            match scheme.as_str() {
-                "http" | "https" => allowed.load(Ordering::SeqCst),
-                "about" | "data" | "blob" => true,
-                _ => false, // file:, сторонние схемы приложений и т.п.
-            }
-        };
-
-        let mut b = WebViewBuilder::new()
-            .with_bounds(self.content_rect())
-            .with_url(url)
-            .with_ipc_handler(ipc)
-            .with_on_page_load_handler(on_load)
-            .with_document_title_changed_handler(on_title)
-            .with_new_window_req_handler(on_new_window)
-            .with_navigation_handler(on_navigate)
-            .with_back_forward_navigation_gestures(true)
-            .with_user_agent(self.user_agent());
-
-        // Представляемся Chrome: UA, navigator.vendor/userAgentData, window.chrome.
-        b = b.with_initialization_script_for_main_only(
-            chrome::script(&self.user_agent(), !self.profile.proxy.is_direct()),
-            false,
-        );
-
-        // Подмена страны/языка/пояса/геопозиции — во всех фреймах, до скриптов страницы.
-        if let Some(id) = &self.profile.identity {
-            b = b.with_initialization_script_for_main_only(identity::spoof_script(id), false);
-        }
-        b = b.with_initialization_script(INJECT_JS);
-
-        // Cookies/кэш/localStorage — в каталоге профиля (profiles/<имя>/web).
-        #[cfg(target_os = "macos")]
-        {
-            use wry::{WebViewBuilderExtDarwin, WebViewBuilderExtMacos};
-            match self.store.get_or_init(|| crate::macos::web_store_in(&self.profile.web_dir())) {
-                // SAFETY: конфигурацию и хранилище создаём на главном потоке.
-                Some(store) => unsafe {
-                    // Общее хранилище профиля, отдельные скрипты и IPC каждой вкладки.
-                    let config = objc2_web_kit::WKWebViewConfiguration::new(objc2::MainThreadMarker::new().unwrap());
-                    config.setWebsiteDataStore(store);
-                    b = b.with_webview_configuration(config);
-                }
-                None => {
-                    eprintln!("WebKit не поддерживает свою папку данных — хранилище в ~/Library/WebKit");
-                    b = b.with_data_store_identifier(self.profile.store_identifier());
-                }
-            }
-        }
-        if let Some(p) = self.effective_proxy.as_ref().and_then(ProxySettings::to_wry) {
-            b = b.with_proxy_config(p);
-        }
-        b.build_as_child(&self.window)
     }
 
     /// Флаг страны профиля (или, без подмены, страны внешнего IP) — первым в заголовке,
@@ -437,11 +405,7 @@ impl App {
 
     fn update_title(&self) {
         let t = Self::window_title(&self.profile, self.exit_info.as_ref(), &self.tabs[self.active].title);
-        self.window.set_title(&t);
-    }
-
-    fn user_agent(&self) -> String {
-        self.profile.user_agent.clone().unwrap_or_else(chrome::user_agent)
+        self.pages.window.set_title(&t);
     }
 
     fn push_tabs(&self) {
@@ -494,7 +458,7 @@ impl App {
     }
 
     fn kill_content(&mut self) {
-        self.net_allowed.store(false, Ordering::SeqCst);
+        self.pages.block();
         for tab in &mut self.tabs {
             if let Some(view) = tab.view.take() {
                 if let Ok(url) = view.url() && origin_of(&url).is_some() {
@@ -515,8 +479,11 @@ impl App {
         if tab.view.is_some() || tab.url.is_empty() || self.net != NetState::Ok {
             return;
         }
-        self.net_allowed.store(true, Ordering::SeqCst);
-        match self.build_content(tab.id, &tab.url) {
+        let Some(proxy) = self.effective_proxy.as_ref().and_then(ProxySettings::to_wry) else {
+            self.toast("Сеть заблокирована: нет прокси для WebKit", true);
+            return;
+        };
+        match self.pages.build(tab, self.content_rect(), &self.profile, proxy) {
             Ok(c) => {
                 let _ = c.focus();
                 self.tabs[self.active].view = Some(c);
@@ -616,12 +583,12 @@ impl App {
                 if let Some(c) = &self.tabs[self.active].view {
                     let _ = c.reload();
                 } else if let Some(tx) = &self.recheck {
-                    let _ = tx.send(());
+                    let _ = tx.send(CheckTrigger::Reload);
                 }
             }
             "recheck" => {
-                if let Some(tx) = &self.recheck {
-                    let _ = tx.send(());
+                if !self.recheck.as_ref().is_some_and(|tx| tx.send(CheckTrigger::RetryButton).is_ok()) {
+                    self.ui("ui.finishRecheck('Проверка подключения недоступна')".into());
                 }
             }
 
@@ -777,12 +744,21 @@ impl App {
         }
         match ev {
             UserEvent::ToolbarIpc(body) => self.on_toolbar(&body),
+            #[cfg(target_os = "macos")]
+            UserEvent::PopupReady(id) => {
+                if let Some(tab) = self.pages.take_popup(id) && self.net == NetState::Ok {
+                    self.tabs.push(tab);
+                    self.select_tab(self.tabs.len() - 1);
+                }
+            }
             UserEvent::Page(id, event) => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id && t.view.is_some()) else { return };
                 match event {
                     PageEvent::ContentIpc { frame_url, body } => self.on_content(i, &frame_url, &body),
                     PageEvent::PageLoad { started, url } => {
-                        self.tabs[i].url = url;
+                        if !url.is_empty() {
+                            self.tabs[i].url = url;
+                        }
                         self.tabs[i].loading = started;
                         self.push_tabs();
                         if i == self.active {
@@ -794,17 +770,21 @@ impl App {
                         self.tabs[i].title = t;
                         self.push_tabs();
                     }
+                    #[cfg(target_os = "macos")]
+                    PageEvent::Close => self.close_tab(i),
+                    #[cfg(not(target_os = "macos"))]
                     PageEvent::OpenUrl(url) if origin_of(&url).is_some() => self.new_tab(url),
+                    #[cfg(not(target_os = "macos"))]
                     PageEvent::OpenUrl(_) => {}
                 }
             }
             UserEvent::Activate => {
-                self.window.set_minimized(false);
-                self.window.set_visible(true);
-                self.window.set_focus();
+                self.pages.window.set_minimized(false);
+                self.pages.window.set_visible(true);
+                self.pages.window.set_focus();
                 crate::macos::activate_self();
             }
-            UserEvent::NetStatus(r) => {
+            UserEvent::NetStatus(trigger, r) => {
                 let changed_ip = matches!(&r, Ok(x) if x.exit != self.exit_info);
                 if let Ok(ok) = &r {
                     self.exit_info = ok.exit.clone();
@@ -822,6 +802,10 @@ impl App {
                     Ok(_) => NetState::Ok,
                     Err(e) => NetState::Down(e),
                 });
+                // Даже если ошибка не изменилась и set_net не обновил интерфейс.
+                if trigger == CheckTrigger::RetryButton {
+                    self.ui("ui.finishRecheck()".into());
+                }
                 if changed_ip {
                     self.push_net_state();
                     self.update_title();
@@ -958,16 +942,12 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     }
 
     let mut app = App {
-        window,
+        pages: pages::Pages::new(window, events.clone(), &profile),
         toolbar,
         tabs: vec![Tab::new(url.unwrap_or_default())],
         active: 0,
-        #[cfg(target_os = "macos")]
-        store: std::cell::OnceCell::new(),
         passwords: PasswordStore::open(&profile),
         bookmarks: profile.load_bookmarks(),
-        events: events.clone(),
-        net_allowed: Arc::new(AtomicBool::new(false)),
         net: NetState::Checking,
         recheck: None,
         exit_info: None,
@@ -1019,6 +999,35 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_returns_to_opener_without_stealing_background_focus() {
+        let mut tabs = vec![Tab::new("parent".into()), Tab::new("other".into())];
+        let mut popup = Tab::new("login".into());
+        popup.opener = Some(tabs[0].id);
+        tabs.push(popup);
+        assert_eq!(remove_tab(&mut tabs, 2, 2), 0);
+
+        let mut popup = Tab::new("login".into());
+        popup.opener = Some(tabs[0].id);
+        tabs.push(popup);
+        assert_eq!(remove_tab(&mut tabs, 1, 2), 1);
+    }
+
+    #[test]
+    fn auth_data_stays_out_of_debug_logs() {
+        let url = "https://example.test/callback?code=private";
+        let events = [
+            UserEvent::ToolbarIpc(url.into()),
+            UserEvent::Page(1, PageEvent::PageLoad { started: true, url: url.into() }),
+            UserEvent::Page(1, PageEvent::Title(url.into())),
+            UserEvent::Page(2, PageEvent::ContentIpc {
+                frame_url: url.into(),
+                body: r#"{"t":"cred","p":"private"}"#.into(),
+            }),
+        ];
+        assert!(!format!("{events:?}").contains("private"));
+    }
 
     #[test]
     fn closing_tabs_keeps_selection_and_returns_to_home() {

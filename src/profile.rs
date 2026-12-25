@@ -16,7 +16,7 @@ pub struct Profile {
     /// Страна/язык/пояс/геопозиция; None — без подмены (реальные значения системы).
     #[serde(default)]
     pub identity: Option<Identity>,
-    /// Свой User-Agent; None — Chrome для macOS по умолчанию (см. chrome.rs).
+    /// Свой User-Agent; None — стандартный User-Agent WebKit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
     /// Идентификатор хранилища WebKit в ~/Library/WebKit — прежнее место данных сайтов
@@ -183,7 +183,7 @@ impl Profile {
         write_json(&self.dir().join("bookmarks.json"), &b)
     }
 
-    // ---- сессия: последняя страница и размер окна ----
+    // ---- сессия: размер окна ----
 
     pub fn load_session(&self) -> Session {
         read_json(&self.dir().join("session.json")).unwrap_or_default()
@@ -286,8 +286,6 @@ pub struct Bookmark {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Session {
-    #[serde(default)]
-    pub url: Option<String>,
     #[serde(default)]
     pub width: Option<f64>,
     #[serde(default)]

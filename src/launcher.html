@@ -76,7 +76,7 @@
       </div>
       <label>Страна</label><select id="fCountry"></select>
     </div>
-    <div class="sub" style="margin-top:8px">Страна задаёт язык, часовой пояс и геопозицию для сайтов. При запуске профиль проверяет, что внешний IP прокси находится в этой стране.</div>
+    <div class="sub" style="margin-top:8px; white-space:normal">Страна задаёт язык, часовой пояс и геопозицию для сайтов. При запуске браузер проверяет, что внешний IP прокси находится в выбранной стране.</div>
     <div id="checkMsg"></div>
     <div class="footer">
       <button id="fCheck">Проверить подключение</button>
@@ -138,7 +138,7 @@ function redraw() {
   const list = $("list");
   if (!profiles.length) {
     list.replaceChildren(el("div", { class: "empty" }, "Профилей пока нет.", el("br"),
-      "Создайте первый — понадобится адрес прокси (SOCKS5 или HTTP)."));
+      "Нужен SSH-сервер или прокси (SOCKS5 или HTTP)."));
   } else {
     list.replaceChildren(...profiles.map(card));
   }
