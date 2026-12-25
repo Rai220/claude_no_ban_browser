@@ -60,8 +60,6 @@ pub fn yield_and_activate(_pid: i32) {}
 ///
 /// Публичного API для этого в WebKit нет: используется `_WKWebsiteDataStoreConfiguration
 /// initWithDirectory:` (на нём построен и публичный `dataStoreForIdentifier:`).
-/// None — если этих методов нет в системе; тогда вызывающий откатывается на хранилище
-/// по идентификатору.
 #[cfg(target_os = "macos")]
 pub fn custom_store_supported() -> bool {
     use objc2::runtime::AnyClass;
@@ -74,7 +72,31 @@ pub fn custom_store_supported() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub fn web_store_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>> {
+pub fn profile_store(profile: &crate::profile::Profile) -> Result<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>, String> {
+    use objc2::MainThreadMarker;
+    use objc2_foundation::NSUUID;
+    use objc2_web_kit::WKWebsiteDataStore;
+
+    let mtm = MainThreadMarker::new().ok_or("WebKit требует главный поток")?;
+    if custom_store_supported() {
+        let dir = profile.web_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Ошибка каталога не должна незаметно переключать профиль на другое хранилище.
+        return web_store_in(&dir).ok_or_else(|| "не удалось открыть хранилище профиля".into());
+    }
+    // Для macOS 14+ без поддержки собственного пути используем только именованное
+    // хранилище WebKit. Нулевые и повторяющиеся UUID отклоняются при запуске.
+    let id = NSUUID::from_bytes(profile.store_identifier()?);
+    // SAFETY: вызывается на главном потоке после проверки версии macOS.
+    let store = unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&id, mtm) };
+    if unsafe { store.identifier() }.as_deref() != Some(&*id) {
+        return Err("WebKit вернул хранилище другого профиля".into());
+    }
+    Ok(store)
+}
+
+#[cfg(target_os = "macos")]
+fn web_store_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>> {
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{MainThreadMarker, msg_send};
@@ -82,11 +104,7 @@ pub fn web_store_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_w
     use objc2_web_kit::WKWebsiteDataStore;
 
     let mtm = MainThreadMarker::new()?;
-    if !custom_store_supported() {
-        return None;
-    }
     let conf_cls = AnyClass::get(c"_WKWebsiteDataStoreConfiguration")?;
-    std::fs::create_dir_all(dir).ok()?;
     let path = NSString::from_str(dir.to_str()?);
     let url = NSURL::fileURLWithPath_isDirectory(&path, true);
     unsafe {

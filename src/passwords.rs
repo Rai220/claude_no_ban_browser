@@ -70,14 +70,11 @@ impl PasswordStore {
     }
 
     /// Удаляет все пароли профиля (при удалении профиля).
-    pub fn delete_all(&mut self) -> Result<(), String> {
-        let profile = self.profile.clone();
+    pub fn forget_profile(profile: &str) -> Result<(), String> {
         vault::update(|d| {
-            d.passwords.remove(&profile);
+            d.passwords.remove(profile);
             Ok(())
-        })?;
-        self.creds.clear();
-        Ok(())
+        })
     }
 
     /// Индекс для окна управления паролями: origin → логины (без паролей).

@@ -106,6 +106,8 @@ impl Launcher {
 
     /// Ok(true) — профиль уже был открыт, его окно выведено вперёд.
     fn open(&self, name: &str) -> Result<bool, String> {
+        let profile = Profile::load(name)?;
+        profile.check_storage()?;
         if Profile::is_running(name) {
             Profile::request_activate(name)?;
             if let Some(pid) = Profile::running_pid(name) {
@@ -113,7 +115,7 @@ impl Launcher {
             }
             return Ok(true);
         }
-        Profile::load(name)?.validate()?;
+        profile.validate()?;
         spawn_profile(name)?;
         Ok(false)
     }
@@ -145,13 +147,15 @@ impl Launcher {
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
+        Profile::check_name(name)?;
         if Profile::is_running(name) {
             return Err(format!("Сначала закройте окно профиля «{name}»"));
         }
         let profile = Profile::load(name);
-        if let Ok(p) = &profile {
-            // Пароли — из хранилища браузера.
-            let _ = PasswordStore::open(p).delete_all();
+        // Даже при повреждённом profile.json не оставляем пароли будущему
+        // профилю с тем же именем. Общую старую папку WebKit не удаляем.
+        PasswordStore::forget_profile(name)?;
+        if let Ok(p) = &profile && p.check_storage().is_ok() {
             // Cookies/кэш прежних версий, ещё не перенесённые из ~/Library/WebKit.
             // Нынешние лежат в каталоге профиля и удаляются вместе с ним.
             for dir in p.legacy_store_dirs() {

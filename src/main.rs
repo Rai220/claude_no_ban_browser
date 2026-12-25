@@ -155,6 +155,7 @@ fn load_profile(name: &str, args: &Args) -> Result<Profile, String> {
     }
     let mut prof = Profile::load(name)?;
     if proxy.is_some() || preset.is_some() {
+        prof.check_storage()?;
         if let Some(p) = proxy {
             prof.proxy = p;
         }

@@ -57,6 +57,10 @@ jobs:
           lipo target/release/minibrowser.app/Contents/MacOS/minibrowser -verify_arch x86_64
           codesign --verify --all-architectures --deep --strict target/release/minibrowser.app
 
+      - name: Изоляция профилей в WebKit
+        timeout-minutes: 3
+        run: python3 scripts/test_profiles.py target/release/minibrowser.app/Contents/MacOS/minibrowser
+
       - name: Архив
         id: pack
         run: |

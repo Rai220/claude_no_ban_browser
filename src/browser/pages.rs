@@ -16,7 +16,7 @@ pub(super) struct Pages {
     user_agent: Option<String>,
     identity_script: Option<String>,
     #[cfg(target_os = "macos")]
-    store: std::cell::OnceCell<Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>>>,
+    store: std::cell::OnceCell<Result<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>, String>>,
     #[cfg(target_os = "macos")]
     pending: std::cell::RefCell<std::collections::HashMap<usize, Tab>>,
 }
@@ -116,29 +116,36 @@ impl Pages {
         profile: &Profile,
         proxy: wry::ProxyConfig,
     ) -> wry::Result<WebView> {
-        self.allowed.set(true);
-        let mut builder = self.builder(tab.id).with_bounds(bounds).with_url(&tab.url);
+        let builder = self.builder(tab.id).with_bounds(bounds);
+        #[cfg(target_os = "macos")]
+        let builder = {
+            use wry::WebViewBuilderExtMacos;
+            let store = self.store.get_or_init(|| crate::macos::profile_store(profile))
+                .as_ref().map_err(|e| std::io::Error::other(e.clone()))?;
+            let mtm = objc2::MainThreadMarker::new().ok_or(wry::Error::NotMainThread)?;
+            // SAFETY: конфигурация и хранилище созданы на главном потоке.
+            let config = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
+            unsafe { config.setWebsiteDataStore(store) };
+            builder.with_webview_configuration(config)
+        };
+        let view = builder.with_proxy_config(proxy).build_as_child(&self.window)?;
         #[cfg(target_os = "macos")]
         {
-            use wry::{WebViewBuilderExtDarwin, WebViewBuilderExtMacos};
-            match self
-                .store
-                .get_or_init(|| crate::macos::web_store_in(&profile.web_dir()))
-            {
-                // SAFETY: конфигурацию и хранилище создаём на главном потоке.
-                Some(store) => unsafe {
-                    let config = objc2_web_kit::WKWebViewConfiguration::new(
-                        objc2::MainThreadMarker::new().unwrap(),
-                    );
-                    config.setWebsiteDataStore(store);
-                    builder = builder.with_webview_configuration(config);
-                },
-                None => builder = builder.with_data_store_identifier(profile.store_identifier()),
+            use wry::WebViewExtMacOS;
+            // Проверяем реальную конфигурацию до первого запроса к сайту.
+            let actual = unsafe { view.webview().configuration().websiteDataStore() };
+            if !self.owns_store(&actual) {
+                return Err(std::io::Error::other("вкладка не привязана к хранилищу профиля").into());
             }
         }
-        builder
-            .with_proxy_config(proxy)
-            .build_as_child(&self.window)
+        self.allowed.set(true);
+        view.load_url(&tab.url)?;
+        Ok(view)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn owns_store(&self, store: &objc2_web_kit::WKWebsiteDataStore) -> bool {
+        matches!(self.store.get(), Some(Ok(own)) if std::ptr::eq(&**own, store))
     }
 
     #[cfg(target_os = "macos")]
@@ -164,7 +171,7 @@ impl Pages {
         // С отдельным контроллером wry направит IPC и автозаполнение в эту вкладку.
         unsafe {
             let source = features.opener.webview.configuration().websiteDataStore();
-            if !std::ptr::eq(&*source, &*config.websiteDataStore()) {
+            if !self.owns_store(&source) || !self.owns_store(&config.websiteDataStore()) {
                 return NewWindowResponse::Deny;
             }
             config.setUserContentController(&WKUserContentController::new(config.mtm()));
@@ -183,6 +190,10 @@ impl Pages {
             }
         };
         let webview = view.webview().into_super();
+        let actual = unsafe { webview.configuration().websiteDataStore() };
+        if !self.owns_store(&actual) {
+            return NewWindowResponse::Deny;
+        }
         let events = self.events.clone();
         tab.close_delegate = crate::macos::PopupDelegate::install(&webview, move || {
             let _ = events.send_event(UserEvent::Page(id, PageEvent::Close));

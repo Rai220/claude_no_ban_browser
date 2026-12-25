@@ -326,16 +326,27 @@ impl App {
                 NetState::Checking => "",
             }
         };
+        use crate::proxy::ProxyKind;
+        let kind = match self.profile.proxy.kind {
+            ProxyKind::Ssh => "SSH",
+            ProxyKind::Http => "HTTP",
+            ProxyKind::Socks5 => "SOCKS5",
+            ProxyKind::None => "без прокси",
+        };
+        let country = self.profile.identity.as_ref().map(|id| &id.country)
+            .or_else(|| self.exit_info.as_ref().map(|x| &x.country));
+        let label = match country {
+            Some(cc) => format!("{} {cc} · {kind}", identity::flag(cc)),
+            None => kind.to_string(),
+        };
         let mut text = self.profile.proxy.display();
-        if let Some(id) = &self.profile.identity {
-            text = format!("{} {} · {text}", identity::flag(&id.country), id.country);
-        }
         if let (Some(x), NetState::Ok) = (&self.exit_info, &self.net) {
             text = format!("{text} · IP {} ({})", x.ip, x.country);
         }
         self.ui(format!(
-            "ui.setProfile({}, {}, {})",
+            "ui.setProfile({}, {}, {}, {})",
             js(&self.profile.name),
+            js(label),
             js(text),
             js(state)
         ));
@@ -872,13 +883,12 @@ pub fn reexec_with_identity(_: &Profile, _: &Option<String>) {}
 pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     // Прокси обязателен — без него окно не открывается.
     profile.validate()?;
+    profile.check_storage()?;
     let lock = profile.lock()?;
     // Cookies и кэш прежних версий — из ~/Library/WebKit в каталог профиля.
     #[cfg(target_os = "macos")]
-    if crate::macos::custom_store_supported()
-        && let Err(e) = profile.migrate_legacy_store()
-    {
-        eprintln!("данные сайтов не перенесены: {e}");
+    if crate::macos::custom_store_supported() {
+        profile.migrate_legacy_store()?;
     }
     let session = profile.load_session();
 

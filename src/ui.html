@@ -21,6 +21,7 @@
   .dot { width:8px; height:8px; border-radius:50%; flex:none; background:var(--mut); }
   .dot.ok { background:var(--ok); } .dot.bad { background:var(--bad); } .dot.direct { background:var(--warn); }
   .bar { padding:6px 10px; border-top:1px solid var(--line); display:flex; gap:8px; align-items:center; }
+  #saveBar > span { min-width:0; overflow-wrap:anywhere; }
   .panel { border-top:1px solid var(--line); padding:10px 12px; max-height:420px; overflow:auto; }
   .panel h3 { margin:4px 0 8px; font-size:13px; }
   .panel h3:not(:first-child) { margin-top:16px; }
@@ -58,6 +59,12 @@
   #root { flex:none; }
   #tabStrip, #tabs, .tab { display:flex; align-items:center; gap:4px; }
   #tabStrip { padding:5px 8px 0; background:rgba(127,127,127,.09); }
+  #profileTag { flex:none; display:flex; align-items:center; max-width:min(38vw, 310px); margin:0 5px 4px 0; padding:4px 9px; border-radius:7px; font-weight:600;
+    background:hsl(var(--hue,215) 65% 47% / .13); color:hsl(var(--hue,215) 70% 29%); }
+  #profileTag:hover { background:hsl(var(--hue,215) 65% 47% / .23); }
+  #profileTag svg { flex:none; margin-right:6px; }
+  #profileStart { overflow:hidden; text-overflow:ellipsis; }
+  @media (prefers-color-scheme: dark) { #profileTag { color:hsl(var(--hue,215) 90% 80%); background:hsl(var(--hue,215) 65% 60% / .2); } }
   #tabs { overflow-x:auto; scrollbar-width:none; }
   #tabs::-webkit-scrollbar { display:none; }
   .tab { flex:0 1 210px; min-width:116px; max-width:230px; border-radius:8px 8px 0 0; padding:3px 5px; }
@@ -80,12 +87,18 @@
   .tile .mut { margin-top:5px; font-size:12px; }
   .letter { width:32px; line-height:32px; text-align:center; border-radius:9px; margin-bottom:12px; font-weight:600; font-size:16px; }
   button:disabled { opacity:.45; cursor:default; }
-  @media (max-width:760px) { .badge { max-width:100px; } }
+  @media (max-width:600px) { #badgeText { display:none; } }
 </style>
 </head>
 <body>
 <div id="root">
   <div id="tabStrip">
+    <button id="profileTag" aria-controls="profPanel">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+        <circle cx="8" cy="5" r="3"/><path d="M2.5 14a5.5 4.5 0 0 1 11 0" stroke-linecap="round"/>
+      </svg>
+      <span id="profileStart"></span><span id="profileEnd"></span>
+    </button>
     <div id="tabs" aria-label="Вкладки"></div>
     <button class="icon" data-cmd="tab_new" title="Новая вкладка (Cmd+T)">＋</button>
   </div>
@@ -105,7 +118,7 @@
   <div id="bmBar" class="hidden"></div>
 
   <div class="bar hidden" id="saveBar">
-    <span>Сохранить пароль для <b id="saveOrigin"></b> (<span id="saveUser"></span>)?</span>
+    <span>Сохранить пароль для <b id="saveOrigin"></b> (<span id="saveUser"></span>) в профиле «<b id="saveProfile"></b>»?</span>
     <button class="pri" id="saveYes">Сохранить</button>
     <button id="saveNo">Не сейчас</button>
   </div>
@@ -352,9 +365,20 @@ window.ui = {
   },
   focusAddr() { $("addr").focus(); $("addr").select(); },
   setLoading(on) { $("reload").textContent = on ? "✕" : "⟳"; $("reload").dataset.cmd = on ? "stop" : "reload"; },
-  setProfile(name, proxyText, state) {
-    $("badge").title = $("badgeText").textContent = name + " · " + proxyText;
+  setProfile(name, label, proxyText, state) {
+    const tag = $("profileTag");
+    tag.title = "Профиль «" + name + "» · Настройки";
+    tag.setAttribute("aria-label", tag.title);
+    // При нехватке места сохраняем окончание имени, например work-01 и work-02.
+    $("profileStart").textContent = name.slice(0, -4);
+    $("profileEnd").textContent = name.slice(-4);
+    $("saveProfile").textContent = name;
+    const hash = Array.from(name).reduce((h, c) => Math.imul(h ^ c.charCodeAt(0), 16777619), 2166136261);
+    tag.style.setProperty("--hue", (hash >>> 0) % 360);
+    $("badge").title = name + " · " + proxyText;
+    $("badgeText").textContent = label;
     $("dot").className = "dot " + state; // ok | bad | direct
+    fit();
   },
   finishRecheck(error) {
     $("retryTrack").classList.add("hidden");
@@ -452,7 +476,7 @@ $("manage").onclick = () => ui.showBookmarks();
 $("btnBm").onclick = $("bmClose").onclick = () => togglePanel("bmPanel");
 $("bmSearch").oninput = renderBookmarks;
 $("btnPw").onclick = () => togglePanel("pwPanel");
-$("btnProf").onclick = $("badge").onclick = () => togglePanel("profPanel");
+$("profileTag").onclick = $("btnProf").onclick = $("badge").onclick = () => togglePanel("profPanel");
 $("retry").onclick = () => {
   $("retry").disabled = true;
   $("retry").textContent = "Проверяем…";
