@@ -126,7 +126,7 @@ open target/release/minibrowser.app
 ```sh
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-python3 scripts/test_popups.py target/release/minibrowser
+python3 scripts/test_popups.py target/release/minibrowser.app/Contents/MacOS/minibrowser
 ```
 
 В [GitHub Actions](https://github.com/Rai220/claude_no_ban_browser/actions/workflows/build.yml) доступны сборки из `main`. Теги вида `v*` запускают публикацию ZIP и контрольной суммы в Releases.

@@ -10,12 +10,14 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+# Имена .local позволяют проверить обычный HTTP и в подписанном .app.
+# Оба сайта обслуживает сам тестовый прокси, DNS ему не нужен.
 START = """<!doctype html><title>Popup test</title>
-<form method="post" action="http://login.test/form" target="form-login">
+<form method="post" action="http://mb-login.local/form" target="form-login">
   <input type="hidden" name="test" value="ok">
 </form>
 <script>
-const login = 'http://login.test';
+const login = 'http://mb-login.local';
 const fail = reason => fetch('/fail-' + reason);
 let child;
 let step = 'callback';
@@ -50,7 +52,7 @@ class Proxy(BaseHTTPRequestHandler):
 
     def do_CONNECT(self):
         # Не устанавливаем ни одного исходящего соединения, в том числе для GeoIP.
-        if self.path not in ('app.test:80', 'login.test:80'):
+        if self.path not in ('mb-app.local:80', 'mb-login.local:80'):
             self.send_error(502)
             return
         self.send_response_only(200)
@@ -86,13 +88,13 @@ class Proxy(BaseHTTPRequestHandler):
                 return self.server.finish('missing cookie')
             self.respond("""<script>
 function report() {
-  opener.postMessage(location.pathname.slice(1), 'http://app.test');
+  opener.postMessage(location.pathname.slice(1), 'http://mb-app.local');
   window.close();
 }
 if (!opener || window.RTCPeerConnection || window.chrome) fetch('/fail-child');
 else if (location.pathname === '/blank') {
   history.replaceState(null, '', '/blank?code=private-test-value');
-  const nested = window.open('http://app.test/nested', 'nested');
+  const nested = window.open('http://mb-app.local/nested', 'nested');
   if (!nested) fetch('/fail-nested');
   onmessage = e => {
     if (e.origin !== 'LOOPBACK' || e.source !== nested) return fetch('/fail-source');
@@ -110,7 +112,7 @@ else if (location.pathname === '/blank') {
             if self.headers.get('Host') != f'127.0.0.1:{self.server.server_port}':
                 return self.server.finish('wrong CLI callback host')
             self.respond("""<script>
-opener.postMessage('nested', 'http://login.test');
+opener.postMessage('nested', 'http://mb-login.local');
 window.close();
 </script>""")
         elif self.path == '/isolated':
@@ -150,7 +152,7 @@ def test(binary):
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         env = dict(os.environ, MINIBROWSER_HOME=home, MINIBROWSER_DEBUG='1')
         cmd = [binary, '--profile', 'popup-test', '--proxy',
-               proxy.loopback, 'http://app.test/start']
+               proxy.loopback, 'http://mb-app.local/start']
         with subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True) as app:
             reader = threading.Thread(target=read_log, args=(app.stderr,), daemon=True)
             reader.start()

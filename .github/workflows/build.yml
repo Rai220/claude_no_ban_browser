@@ -51,8 +51,9 @@ jobs:
             -output target/release/minibrowser
           lipo -info target/release/minibrowser
           SKIP_BUILD=1 ./scripts/bundle.sh
-          lipo -verify_arch arm64 x86_64 target/release/minibrowser.app/Contents/MacOS/minibrowser
-          codesign --verify --deep --strict target/release/minibrowser.app
+          lipo -verify_arch arm64 target/release/minibrowser.app/Contents/MacOS/minibrowser
+          lipo -verify_arch x86_64 target/release/minibrowser.app/Contents/MacOS/minibrowser
+          codesign --verify --all-architectures --deep --strict target/release/minibrowser.app
 
       - name: Архив
         id: pack
@@ -60,8 +61,8 @@ jobs:
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then VERSION="${GITHUB_REF_NAME#v}"; fi
           NAME="minibrowser-${VERSION}-macos-universal"
-          # ditto сохраняет структуру бандла и атрибуты (zip -r ломает .app)
-          ditto -c -k --keepParent target/release/minibrowser.app "${NAME}.zip"
+          # Оставляем структуру .app без локальных метаданных и файлов ._*
+          ditto -c -k --norsrc --noextattr --noacl --keepParent target/release/minibrowser.app "${NAME}.zip"
           shasum -a 256 "${NAME}.zip" | tee "${NAME}.zip.sha256"
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
 
