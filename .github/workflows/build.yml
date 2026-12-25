@@ -53,8 +53,8 @@ jobs:
             -output target/release/minibrowser
           lipo -info target/release/minibrowser
           SKIP_BUILD=1 ./scripts/bundle.sh
-          lipo -verify_arch arm64 target/release/minibrowser.app/Contents/MacOS/minibrowser
-          lipo -verify_arch x86_64 target/release/minibrowser.app/Contents/MacOS/minibrowser
+          lipo target/release/minibrowser.app/Contents/MacOS/minibrowser -verify_arch arm64
+          lipo target/release/minibrowser.app/Contents/MacOS/minibrowser -verify_arch x86_64
           codesign --verify --all-architectures --deep --strict target/release/minibrowser.app
 
       - name: Архив
