@@ -14,9 +14,11 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Обе задачи используют Intel из-за очередей на ARM64 (macos-latest).
+  # В универсальную сборку по-прежнему входят arm64 и x86_64.
   check:
     name: Тесты и clippy
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -29,7 +31,7 @@ jobs:
   bundle:
     name: Сборка minibrowser.app (universal)
     needs: check
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
