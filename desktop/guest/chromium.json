@@ -1,0 +1,13 @@
+{
+  "ProxySettings": {
+    "ProxyMode": "fixed_servers",
+    "ProxyServer": "http://127.0.0.1:17841",
+    "ProxyBypassList": "localhost;127.0.0.1;[::1]"
+  },
+  "QuicAllowed": false,
+  "DnsOverHttpsMode": "off",
+  "BackgroundModeEnabled": false,
+  "PasswordManagerEnabled": false,
+  "BrowserSignin": 0,
+  "DefaultBrowserSettingEnabled": false
+}

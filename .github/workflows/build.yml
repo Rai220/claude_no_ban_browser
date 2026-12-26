@@ -28,6 +28,7 @@ jobs:
           version=$(python3 scripts/release.py check "${args[@]}")
           echo "version=$version" >> "$GITHUB_OUTPUT"
           python3 scripts/test_release.py
+          python3 -B desktop/test_companion.py
 
   desktop:
     name: ${{ matrix.platform }} x86-64
@@ -146,6 +147,7 @@ jobs:
           python3 scripts/test_profiles.py "$bin"
           python3 scripts/test_network.py "$bin"
           python3 scripts/test_popups.py "$bin"
+          python3 scripts/test_transport.py "$bin"
 
       - uses: actions/upload-artifact@v7
         with:

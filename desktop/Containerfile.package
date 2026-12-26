@@ -1,0 +1,13 @@
+FROM localhost/claude-us-base:1
+RUN --mount=type=bind,source=claude.deb,target=/tmp/claude.deb \
+    echo '720978eb8ae541f20a95afa235dabae9e5bda75112775bf9db9ff207949ca948  /tmp/claude.deb' | sha256sum -c - && \
+    echo CLAUDE_DESKTOP_ADD_REPO=false >/etc/default/claude-desktop && \
+    dpkg -i /tmp/claude.deb && test -x /usr/bin/claude-desktop
+COPY managed-settings.json /etc/claude-desktop/managed-settings.json
+COPY chromium.json /etc/chromium/policies/managed/claude.json
+ENV HOME=/home/claude DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/runtime-claude LANG=C.UTF-8 \
+    HTTP_PROXY=http://127.0.0.1:17841 HTTPS_PROXY=http://127.0.0.1:17841 \
+    http_proxy=http://127.0.0.1:17841 https_proxy=http://127.0.0.1:17841 \
+    no_proxy=localhost,127.0.0.1,::1 NO_PROXY=localhost,127.0.0.1,::1 DISABLE_AUTOUPDATER=1
+USER 1000:1000
+WORKDIR /home/claude

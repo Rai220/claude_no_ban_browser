@@ -1,6 +1,8 @@
 //! Окно профиля: панель (адрес, закладки, пароли, настройки) и страница.
 
 mod pages;
+#[cfg(target_os = "macos")]
+mod pair;
 
 use crate::identity::{self, Identity};
 use crate::passwords::{Credential, PasswordStore};
@@ -43,6 +45,10 @@ enum UserEvent {
     PopupReady(usize),
     NetStatus(CheckTrigger, Result<NetOk, String>),
     Menu(String),
+    #[cfg(target_os = "macos")]
+    DesktopOpen(pair::Request),
+    #[cfg(target_os = "macos")]
+    DesktopLink(bool),
     Activate,
 }
 
@@ -57,6 +63,8 @@ impl std::fmt::Debug for UserEvent {
                     PageEvent::PageLoad { started: true, .. } => "Started",
                     PageEvent::PageLoad { .. } => "Finished",
                     PageEvent::Title(_) => "Title",
+                    #[cfg(target_os = "macos")]
+                    PageEvent::DesktopReturn(_) => "DesktopReturn",
                     PageEvent::Close => "Close",
                 };
                 write!(f, "Page({id}, {kind})")
@@ -67,6 +75,10 @@ impl std::fmt::Debug for UserEvent {
                 write!(f, "NetStatus({trigger:?}, {state})")
             }
             Self::Menu(id) => write!(f, "Menu({id})"),
+            #[cfg(target_os = "macos")]
+            Self::DesktopOpen(_) => f.write_str("DesktopOpen"),
+            #[cfg(target_os = "macos")]
+            Self::DesktopLink(_) => f.write_str("DesktopLink"),
             Self::Activate => f.write_str("Activate"),
         }
     }
@@ -76,6 +88,8 @@ enum PageEvent {
     ContentIpc { frame_url: String, body: String },
     PageLoad { started: bool, url: String },
     Title(String),
+    #[cfg(target_os = "macos")]
+    DesktopReturn(String),
     Close,
 }
 
@@ -156,6 +170,8 @@ struct App {
     pending_cred: Option<(String, Credential)>,
     /// Блокировка профиля; отпускается перед перезапуском окна.
     lock: Option<ProfileLock>,
+    #[cfg(target_os = "macos")]
+    desktop: Option<pair::Request>,
 }
 
 // ---------------------------------------------------------------- утилиты
@@ -455,6 +471,8 @@ impl App {
     }
 
     fn close_tab(&mut self, index: usize) {
+        #[cfg(target_os = "macos")]
+        self.desktop_cancel_tab(index);
         let was_active = index == self.active;
         self.active = remove_tab(&mut self.tabs, self.active, index);
         if was_active {
@@ -465,6 +483,8 @@ impl App {
     }
 
     fn kill_content(&mut self) {
+        #[cfg(target_os = "macos")]
+        { self.desktop = None; }
         self.pages.block();
         for tab in &mut self.tabs {
             if let Some(view) = tab.view.take() {
@@ -572,6 +592,8 @@ impl App {
             }
             "go" => self.navigate(normalize_input(&s("input"))),
             "home" => {
+                #[cfg(target_os = "macos")]
+                self.desktop_cancel_tab(self.active);
                 self.tabs[self.active] = Tab::new(String::new());
                 self.show_active();
             }
@@ -776,9 +798,15 @@ impl App {
                         self.tabs[i].title = t;
                         self.push_tabs();
                     }
+                    #[cfg(target_os = "macos")]
+                    PageEvent::DesktopReturn(url) => self.desktop_return(i, &url),
                     PageEvent::Close => self.close_tab(i),
                 }
             }
+            #[cfg(target_os = "macos")]
+            UserEvent::DesktopOpen(request) => self.desktop_open(request),
+            #[cfg(target_os = "macos")]
+            UserEvent::DesktopLink(_) => (), // Обрабатывается в цикле событий окна.
             UserEvent::Activate => {
                 self.pages.window.set_minimized(false);
                 self.pages.window.set_visible(true);
@@ -803,6 +831,8 @@ impl App {
                     Ok(_) => NetState::Ok,
                     Err(e) => NetState::Down(e),
                 });
+                #[cfg(target_os = "macos")]
+                self.desktop_ready();
                 // Даже если ошибка не изменилась и set_net не обновил интерфейс.
                 if trigger == CheckTrigger::RetryButton {
                     self.ui("ui.finishRecheck()".into());
@@ -813,6 +843,12 @@ impl App {
                 }
             }
             UserEvent::Menu(id) => match id.as_str() {
+                #[cfg(target_os = "macos")]
+                "desktop_open" => {
+                    if !pair::launch(&self.profile) {
+                        self.toast("Не удалось открыть Claude US. Проверьте установку и привязку профиля.", true);
+                    }
+                }
                 "tab_new" => self.new_tab(String::new()),
                 "tab_close" => self.close_tab(self.active),
                 "tab_prev" => self.select_tab((self.active + self.tabs.len() - 1) % self.tabs.len()),
@@ -964,9 +1000,13 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         toolbar_full: false,
         pending_cred: None,
         lock: Some(lock),
+        #[cfg(target_os = "macos")]
+        desktop: None,
         profile,
     };
 
+    #[cfg(target_os = "macos")]
+    pair::watch(&app.profile, events.clone());
     let country = app.profile.identity.as_ref().map(|i| i.country.clone());
     if macos_major_version().is_some_and(|v| v < 14) {
         // WebKit поддерживает прокси только с macOS 14 — иначе трафик ушёл бы напрямую.
@@ -987,6 +1027,8 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         *control_flow = ControlFlow::Wait;
         let _keep_menu_alive = &menu;
         match event {
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(UserEvent::DesktopLink(linked)) => menu::desktop_link(&menu, linked),
             Event::UserEvent(ev) => app.handle(ev),
             Event::WindowEvent { event: WindowEvent::Resized(_), .. }
             | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
@@ -1028,6 +1070,8 @@ mod tests {
             UserEvent::ToolbarIpc(url.into()),
             UserEvent::Page(1, PageEvent::PageLoad { started: true, url: url.into() }),
             UserEvent::Page(1, PageEvent::Title(url.into())),
+            #[cfg(target_os = "macos")]
+            UserEvent::Page(1, PageEvent::DesktopReturn(url.into())),
             UserEvent::Page(2, PageEvent::ContentIpc {
                 frame_url: url.into(),
                 body: r#"{"t":"cred","p":"private"}"#.into(),

@@ -63,6 +63,14 @@ impl Pages {
         }))
     }
 
+    #[cfg(target_os = "macos")]
+    fn desktop_return(&self, id: usize, url: String) {
+        if self.allowed.get() {
+            let event = PageEvent::DesktopReturn(url);
+            let _ = self.events.send_event(UserEvent::Page(id, event));
+        }
+    }
+
     pub fn block(&self) {
         self.allowed.set(false);
         for (_, tab) in self.pending.take() {
@@ -99,6 +107,13 @@ impl Pages {
                 let _ = title.send_event(UserEvent::Page(id, PageEvent::Title(t)));
             })
             .with_navigation_handler(move |url| {
+                #[cfg(target_os = "macos")]
+                if super::pair::callback(&url) {
+                    if let Some(pages) = navigation.upgrade() {
+                        pages.desktop_return(id, url);
+                    }
+                    return false;
+                }
                 match url
                     .split(':')
                     .next()
@@ -115,6 +130,11 @@ impl Pages {
                 let Some(pages) = host.upgrade().filter(|p| p.allowed.get()) else {
                     return NewWindowResponse::Deny;
                 };
+                #[cfg(target_os = "macos")]
+                if super::pair::callback(&url) {
+                    pages.desktop_return(id, url);
+                    return NewWindowResponse::Deny;
+                }
                 pages.popup(id, url, features)
             })
             .with_back_forward_navigation_gestures(true)

@@ -69,3 +69,19 @@ pub fn build(browser: bool) -> Menu {
     .unwrap();
     Menu::with_items(&[&app, &edit, &nav, &bookmarks, &window]).unwrap()
 }
+
+/// На Mac только в окне профиля, выбранного для Claude US.
+#[cfg(target_os = "macos")]
+pub fn desktop_link(menu: &Menu, linked: bool) {
+    let items = menu.items();
+    let Some(app) = items.first().and_then(|item| item.as_submenu()) else { return; };
+    let current = app.items().into_iter().position(|item| item.id().0 == "desktop_open");
+    match (linked, current) {
+        (true, None) => {
+            let item = MenuItem::with_id("desktop_open", "Открыть Claude US", true, None);
+            let _ = app.insert(&item, 3);
+        }
+        (false, Some(index)) => { app.remove_at(index); }
+        _ => {}
+    }
+}

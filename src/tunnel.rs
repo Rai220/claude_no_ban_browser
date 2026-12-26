@@ -511,7 +511,21 @@ pub fn run_transport(host: &str, port: &str, iface: &str) -> ! {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut up);
         let _ = up.shutdown(std::net::Shutdown::Write);
     });
-    let _ = std::io::copy(&mut down, &mut std::io::stdout().lock());
+    // stdout в Rust буферизуется по строкам. В SSH после приветствия идут
+    // двоичные пакеты, и сервер не пришлёт следующий, пока клиент не ответит.
+    let mut out = std::io::stdout().lock();
+    let mut buf = [0; 32 * 1024];
+    loop {
+        let n = match down.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if out.write_all(&buf[..n]).and_then(|_| out.flush()).is_err() {
+            break;
+        }
+    }
     std::process::exit(0)
 }
 

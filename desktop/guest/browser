@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+# No URL is passed to any macOS command line.
+case "${1-}" in
+    https://claude.com/cai/login/app-google-auth*|https://claude.ai/login/app-google-auth*)
+        /usr/bin/python3 -I /opt/handoff.py open "$1" && exit 0
+        ;;
+    http://*|https://*) ;;
+    *) exit 2 ;;
+esac
+exec /usr/bin/chromium --no-first-run --disable-background-networking --disable-quic \
+    --proxy-server=http://127.0.0.1:17841 --host-resolver-rules='MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1' -- "$1"

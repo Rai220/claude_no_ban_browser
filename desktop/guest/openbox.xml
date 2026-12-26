@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <desktops><number>1</number></desktops>
+  <theme><name>Clearlooks</name><titleLayout>NLIMC</titleLayout></theme>
+  <keyboard>
+    <keybind key="A-Tab"><action name="NextWindow"/></keybind>
+    <keybind key="A-F4"><action name="Close"/></keybind>
+  </keyboard>
+  <applications>
+    <application class="*laude*" type="normal"><maximized>yes</maximized><decor>no</decor></application>
+    <application class="*hromium*" type="normal"><maximized>yes</maximized></application>
+  </applications>
+</openbox_config>

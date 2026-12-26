@@ -1,0 +1,5 @@
+{
+  "egressProxyUrl": "http://127.0.0.1:17841",
+  "disableAutoUpdates": true,
+  "secureVmFeaturesEnabled": false
+}

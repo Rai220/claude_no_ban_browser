@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=minibrowser
+Type=Application
+NoDisplay=true
+Exec=/opt/browser %u
+Terminal=false
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
