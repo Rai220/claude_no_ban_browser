@@ -113,6 +113,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: macOS · offline Desktop checks (no Claude package)
+        run: |
+          python3 -B -m unittest discover -s desktop -p 'test_*.py'
+          cp desktop/Viewer.swift "$RUNNER_TEMP/main.swift"
+          swiftc -typecheck -target x86_64-apple-macosx14.0 "$RUNNER_TEMP/main.swift" desktop/MacAccess.swift desktop/MacScreen.swift
 
   bundle:
     name: Сборка minibrowser.app (universal)

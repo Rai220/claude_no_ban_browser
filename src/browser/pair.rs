@@ -26,7 +26,7 @@ struct Open {
     url: String,
 }
 
-fn directory() -> Option<PathBuf> {
+pub(super) fn directory() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("MINIBROWSER_HOME") {
         return Some(PathBuf::from(home).join("desktop"));
     }
@@ -62,7 +62,7 @@ fn current(profile: &Profile) -> bool {
         })
 }
 
-fn paired(profile: &Profile) -> bool {
+pub(super) fn paired(profile: &Profile) -> bool {
     directory().is_some_and(|dir| enabled(&dir))
         && current(profile)
         && profile.check_storage().is_ok()
@@ -70,7 +70,7 @@ fn paired(profile: &Profile) -> bool {
 
 // В sockaddr_un на macOS помещается до 103 байт пути и завершающий ноль.
 // Оба варианта содержат полный UUID. Короткий путь нужен для длинного HOME.
-fn socket_directory(dir: &Path, profile: &Profile) -> Option<PathBuf> {
+pub(super) fn socket_directory(dir: &Path, profile: &Profile) -> Option<PathBuf> {
     let key = uuid::Uuid::from_bytes(profile.store_identifier().ok()?).simple();
     let folder = dir.join(format!("p-{key}"));
     if folder.join("s").as_os_str().len() <= 103 {
@@ -145,7 +145,7 @@ fn same_user(stream: &UnixStream) -> bool {
     unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer, &mut group) == 0 && peer == uid() }
 }
 
-fn connected(stream: &UnixStream) -> bool {
+pub(super) fn connected(stream: &UnixStream) -> bool {
     let mut byte = 0u8;
     // SAFETY: буфер на один байт, MSG_PEEK не потребляет данные. На входе допустима одна строка.
     let n = unsafe {
@@ -159,7 +159,7 @@ fn connected(stream: &UnixStream) -> bool {
     n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
 
-fn read_request(stream: &UnixStream, profile: &Profile) -> Option<String> {
+pub(super) fn read_message(stream: &UnixStream) -> Option<Vec<u8>> {
     if !same_user(stream) {
         return None;
     }
@@ -172,21 +172,29 @@ fn read_request(stream: &UnixStream, profile: &Profile) -> Option<String> {
     if !line.ends_with(b"\n") || !input.buffer().is_empty() {
         return None;
     }
-    let request: Open = serde_json::from_slice(&line).ok()?;
+    Some(line)
+}
+
+fn read_request(stream: &UnixStream, profile: &Profile) -> Option<String> {
+    let request: Open = serde_json::from_slice(&read_message(stream)?).ok()?;
     (request.profile == profile.name
         && request.store_id == profile.store_id
         && allowed(&request.url))
     .then_some(request.url)
 }
 
-struct Listener {
-    socket: UnixListener,
+pub(super) struct Listener {
+    pub(super) socket: UnixListener,
     path: PathBuf,
     _lock: File,
 }
 
 impl Listener {
     fn bind(dir: &Path) -> io::Result<Self> {
+        Self::named(dir, "s", "browser.lock")
+    }
+
+    pub(super) fn named(dir: &Path, name: &str, lock: &str) -> io::Result<Self> {
         match fs::DirBuilder::new().mode(0o700).create(dir) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -202,11 +210,11 @@ impl Listener {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.join("browser.lock"))?;
+            .open(dir.join(lock))?;
         if !private_file(&lock.metadata()?) || !crate::flock::try_exclusive(&lock)? {
             return Err(io::ErrorKind::AddrInUse.into());
         }
-        let path = dir.join("s");
+        let path = dir.join(name);
         if let Ok(m) = fs::symlink_metadata(&path) {
             if !m.file_type().is_socket() || m.uid() != uid() {
                 return Err(io::ErrorKind::AlreadyExists.into());

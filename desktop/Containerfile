@@ -1,4 +1,4 @@
 FROM localhost/claude-us-package:20.3155.1
 COPY paired-browser.desktop /usr/share/applications/paired-browser.desktop
-COPY handoff.py check.py desktop.sh browser openbox.xml bridge.py /opt/
+COPY tools_server.py handoff.py check.py desktop.sh browser openbox.xml bridge.py /opt/
 ENTRYPOINT ["/usr/bin/python3", "-I", "/opt/bridge.py"]

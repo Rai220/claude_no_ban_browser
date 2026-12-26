@@ -3,6 +3,8 @@
 mod pages;
 #[cfg(target_os = "macos")]
 mod pair;
+#[cfg(target_os = "macos")]
+mod tab_control;
 
 use crate::identity::{self, Identity};
 use crate::passwords::{Credential, PasswordStore};
@@ -49,6 +51,8 @@ enum UserEvent {
     DesktopOpen(pair::Request),
     #[cfg(target_os = "macos")]
     DesktopLink(bool),
+    #[cfg(target_os = "macos")]
+    TabControl(Box<tab_control::Event>),
     Activate,
 }
 
@@ -79,6 +83,8 @@ impl std::fmt::Debug for UserEvent {
             Self::DesktopOpen(_) => f.write_str("DesktopOpen"),
             #[cfg(target_os = "macos")]
             Self::DesktopLink(_) => f.write_str("DesktopLink"),
+            #[cfg(target_os = "macos")]
+            Self::TabControl(_) => f.write_str("TabControl"),
             Self::Activate => f.write_str("Activate"),
         }
     }
@@ -172,6 +178,8 @@ struct App {
     lock: Option<ProfileLock>,
     #[cfg(target_os = "macos")]
     desktop: Option<pair::Request>,
+    #[cfg(target_os = "macos")]
+    grant: Option<tab_control::Grant>,
 }
 
 // ---------------------------------------------------------------- утилиты
@@ -428,6 +436,8 @@ impl App {
 
     fn update_title(&self) {
         let t = Self::window_title(&self.profile, self.exit_info.as_ref(), &self.tabs[self.active].title);
+        #[cfg(target_os = "macos")]
+        let t = if self.grant.is_some() { format!("🔴 Claude видит вкладку · {t}") } else { t };
         self.pages.window.set_title(&t);
     }
 
@@ -456,6 +466,8 @@ impl App {
 
     fn select_tab(&mut self, index: usize) {
         if index == self.active { return; }
+        #[cfg(target_os = "macos")]
+        self.revoke();
         if let Some(view) = &self.tabs[self.active].view {
             let _ = view.set_visible(false);
         }
@@ -472,7 +484,10 @@ impl App {
 
     fn close_tab(&mut self, index: usize) {
         #[cfg(target_os = "macos")]
-        self.desktop_cancel_tab(index);
+        {
+            self.desktop_cancel_tab(index);
+            if index == self.active { self.revoke(); }
+        }
         let was_active = index == self.active;
         self.active = remove_tab(&mut self.tabs, self.active, index);
         if was_active {
@@ -484,7 +499,7 @@ impl App {
 
     fn kill_content(&mut self) {
         #[cfg(target_os = "macos")]
-        { self.desktop = None; }
+        { self.desktop = None; self.revoke(); }
         self.pages.block();
         for tab in &mut self.tabs {
             if let Some(view) = tab.view.take() {
@@ -593,7 +608,7 @@ impl App {
             "go" => self.navigate(normalize_input(&s("input"))),
             "home" => {
                 #[cfg(target_os = "macos")]
-                self.desktop_cancel_tab(self.active);
+                { self.desktop_cancel_tab(self.active); self.revoke(); }
                 self.tabs[self.active] = Tab::new(String::new());
                 self.show_active();
             }
@@ -747,6 +762,8 @@ impl App {
                     return;
                 }
                 self.ui(format!("ui.askSave({}, {})", js(&origin), js(&cred.username)));
+                #[cfg(target_os = "macos")]
+                self.revoke();
                 self.pending_cred = Some((origin, cred));
             }
             Some("need_fill") => {
@@ -784,6 +801,8 @@ impl App {
                 match event {
                     PageEvent::ContentIpc { frame_url, body } => self.on_content(i, &frame_url, &body),
                     PageEvent::PageLoad { started, url } => {
+                        #[cfg(target_os = "macos")]
+                        if started && i == self.active { self.revoke(); }
                         if !url.is_empty() {
                             self.tabs[i].url = url;
                         }
@@ -805,6 +824,8 @@ impl App {
             }
             #[cfg(target_os = "macos")]
             UserEvent::DesktopOpen(request) => self.desktop_open(request),
+            #[cfg(target_os = "macos")]
+            UserEvent::TabControl(_) => (),
             #[cfg(target_os = "macos")]
             UserEvent::DesktopLink(_) => (), // Обрабатывается в цикле событий окна.
             UserEvent::Activate => {
@@ -1002,11 +1023,15 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         lock: Some(lock),
         #[cfg(target_os = "macos")]
         desktop: None,
+        #[cfg(target_os = "macos")]
+        grant: None,
         profile,
     };
 
     #[cfg(target_os = "macos")]
     pair::watch(&app.profile, events.clone());
+    #[cfg(target_os = "macos")]
+    let event_proxy = events.clone();
     let country = app.profile.identity.as_ref().map(|i| i.country.clone());
     if macos_major_version().is_some_and(|v| v < 14) {
         // WebKit поддерживает прокси только с macOS 14 — иначе трафик ушёл бы напрямую.
@@ -1026,9 +1051,18 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep_menu_alive = &menu;
+        #[cfg(target_os = "macos")]
+        let active = app.grant.is_some();
         match event {
             #[cfg(target_os = "macos")]
-            Event::UserEvent(UserEvent::DesktopLink(linked)) => menu::desktop_link(&menu, linked),
+            Event::UserEvent(UserEvent::DesktopLink(linked)) => {
+                if !linked { app.revoke(); }
+                menu::desktop_link(&menu, linked);
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(UserEvent::Menu(id)) if id == "desktop_tab" => app.toggle_grant(event_proxy.clone()),
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(UserEvent::TabControl(control)) => app.control(*control),
             Event::UserEvent(ev) => app.handle(ev),
             Event::WindowEvent { event: WindowEvent::Resized(_), .. }
             | Event::WindowEvent { event: WindowEvent::ScaleFactorChanged { .. }, .. } => {
@@ -1041,6 +1075,14 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
             // Cmd+Q
             Event::LoopDestroyed => app.on_close(),
             _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        {
+            app.validate_grant();
+            if active != app.grant.is_some() {
+                menu::tab_grant(&menu, app.grant.is_some());
+                app.update_title();
+            }
         }
     });
 }

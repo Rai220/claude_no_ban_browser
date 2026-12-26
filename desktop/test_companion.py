@@ -11,7 +11,7 @@ from unittest.mock import patch
 import companion as c
 import desktop
 import transport
-from guest import handoff
+from guest import check, handoff
 
 START = 'https://claude.com/cai/login/app-google-auth?fixture=local'
 RETURN = 'claude://login/google-auth?fixture=return'
@@ -175,13 +175,48 @@ class TestHandoff(unittest.TestCase):
             with patch.object(handoff.sys, 'stdin', stream), \
                     patch.object(Path, 'read_text', return_value='42'), \
                     patch.object(Path, 'samefile', return_value=True), \
+                    patch.object(handoff.subprocess, 'run') as guard, \
                     patch.object(handoff.os, 'execv') as linux_launch:
                 handoff.deliver()
                 if url == RETURN:
+                    guard.assert_called_once()
+                    self.assertEqual(guard.call_args.args[0], ['/usr/bin/python3', '-I', '/opt/check.py', '--launch'])
+                    self.assertTrue(guard.call_args.kwargs['check'])
                     linux_launch.assert_called_once_with('/usr/bin/claude-desktop', ['claude-desktop', RETURN])
                 else:
+                    guard.assert_not_called()
                     linux_launch.assert_not_called()
             stream.close()
+
+
+    def test_guest_requires_container_and_verified_https(self):
+        with patch.object(check.os.path, 'isfile', return_value=False), \
+                patch.object(check.subprocess, 'run') as curl:
+            self.assertRaises(SystemExit, check.check_launch)
+            curl.assert_not_called()
+        with patch.object(check, 'check_container'), patch.object(check.subprocess, 'run') as curl:
+            for code, status in [(7, b'000'), (22, b'502'), (0, b'302')]:
+                curl.return_value.returncode = code
+                curl.return_value.stdout = status
+                self.assertRaises(SystemExit, check.check_launch)
+            curl.return_value.returncode = 0
+            curl.return_value.stdout = b'200'
+            check.check_launch()
+            args, opts = curl.call_args
+            self.assertEqual(args[0][:2], ['/usr/bin/curl', '-q'])
+            self.assertEqual(args[0][args[0].index('--noproxy') + 1], '')
+            self.assertEqual(args[0][args[0].index('--proxy') + 1], 'http://127.0.0.1:17841')
+            self.assertEqual(opts['env'], {})
+
+    def test_callback_offline_never_executes(self):
+        stream = io.TextIOWrapper(io.BytesIO(RETURN.encode() + b'\n'))
+        with stream, patch.object(handoff.sys, 'stdin', stream), \
+                patch.object(Path, 'read_text', return_value='42'), \
+                patch.object(Path, 'samefile', return_value=True), \
+                patch.object(handoff.subprocess, 'run', side_effect=handoff.subprocess.CalledProcessError(1, 'guard')), \
+                patch.object(handoff.os, 'execv') as linux_launch:
+            self.assertRaises(handoff.subprocess.CalledProcessError, handoff.deliver)
+            linux_launch.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -23,4 +23,5 @@ xdg-mime default com.anthropic.Claude.desktop x-scheme-handler/claude
 xdg-mime default paired-browser.desktop x-scheme-handler/http x-scheme-handler/https
 gnome-keyring-daemon --unlock --components=secrets >/dev/null
 echo "$$" > /tmp/claude.pid
+/usr/bin/python3 -I /opt/check.py --launch </dev/null >/dev/null
 exec /usr/bin/claude-desktop > /tmp/app.log 2>&1

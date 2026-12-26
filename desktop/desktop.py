@@ -30,10 +30,14 @@ import bridge
 from window_server import Viewer
 import transport
 from companion import Companion
+from mac_tools import MacTools
+
+
+_stdout_lock = threading.Lock()
 
 
 def say(text):
-    with contextlib.suppress(BrokenPipeError):
+    with _stdout_lock, contextlib.suppress(BrokenPipeError):
         print(text, flush=True)
 
 
@@ -83,7 +87,8 @@ class Desktop:
         self.pair = pair
         self.name = ('claude-us-check-' if TEST else 'claude-us-desktop-') + transport.identity(pair)
         self.volume, self.keyfile = transport.storage(pair)
-        self.tunnel = self.companion = None
+        self.tunnel = self.companion = self.tools = None
+        self.cid = None
         self.online = threading.Event()
         self.quit = threading.Event()
         self.claude_connected = threading.Event()
@@ -96,7 +101,9 @@ class Desktop:
             self.claude_connected.set()
 
     def run(self, *args, **kw):
-        return output(self.vm + ['exec', self.name] + list(args), **kw)
+        if self.cid is None:
+            raise RuntimeError('Контейнер ещё не проверен.')
+        return output(self.vm + ['exec', self.cid] + list(args), **kw)
 
     def curl(self, url, seconds=16):
         return self.run('curl', '-q', '--fail', '--silent', '--max-time', str(seconds),
@@ -120,6 +127,8 @@ class Desktop:
             say(f'minibrowser SOCKS on loopback port {self.tunnel.port}')
         if self.quit.is_set():
             return
+        if not self.online.is_set():
+            raise RuntimeError('Нет действующего туннеля для контейнера.')
         say('STATUS Проверяю изоляцию сети…')
         cmd = self.vm + ['run', '--rm', '-i', '--pull=never', '--name=' + self.name,
              '--label=local.claudeus.session=' + self.tag, '--log-driver=none',
@@ -152,20 +161,42 @@ class Desktop:
         if (meta['HostConfig']['NetworkMode'] != 'none' or meta['HostConfig']['Privileged']
                 or mounts != ([] if TEST else [('volume', self.volume, '/home/claude')])):
             raise RuntimeError('Изоляция контейнера не подтверждена. Запуск остановлен.')
+        if (meta.get('Image') != image or not re.fullmatch('[0-9a-f]{64}', meta.get('Id', ''))
+                or str(meta.get('Config', {}).get('User')) != '1000:1000'):
+            raise RuntimeError('Образ или пользователь контейнера не совпадает с установленной версией.')
+        self.cid = meta['Id']
         check = self.run('python3', '-I', '/opt/check.py')
         if TEST:
             say(check)
         say('STATUS Проверяю HTTPS через туннель…')
         self.curl('https://example.com/')
+        if TEST:
+            self.test_isolation()
         if self.quit.is_set():
             return
-        self.companion = Companion(self.vm + ['exec', '-i', self.name], self.pair, self.online, self.quit, say)
+        self.companion = Companion(self.vm + ['exec', '-i', self.cid], self.pair, self.online, self.quit, say)
         self.companion.start()
+        self.tools = MacTools(self.vm + ['exec', '-i', self.cid], self.pair, self.online, self.quit, say)
+        try:
+            self.tools.start()
+            self.run('/usr/bin/python3', '-I', '/opt/tools_server.py', 'configure')
+        except (OSError, RuntimeError, sp.SubprocessError):
+            self.tools.close()
+            self.tools = None
+            say('TOOLS unavailable')
+            if TEST:
+                raise
+            say('NOTICE Инструменты Mac недоступны. Проверьте настройки локальных MCP в Claude.')
+        if self.quit.is_set():
+            return
         say('STATUS Запускаю Claude Desktop…')
         log = '/home/claude/.config/Claude/logs/main.log'
         offset = self.run('sh', '-c', 'stat -c %s ' + log + ' 2>/dev/null || echo 0')
         key = keyring_key(self.keyfile)
-        self.app = sp.Popen(self.vm + ['exec', '-i', self.name, '/bin/sh', '/opt/desktop.sh'],
+        self.tunnel.check()
+        if self.quit.is_set() or not self.online.is_set() or not self.link.is_alive() or self.container.poll() is not None:
+            raise RuntimeError('Туннель недоступен. Claude не запущен.')
+        self.app = sp.Popen(self.vm + ['exec', '-i', self.cid, '/bin/sh', '/opt/desktop.sh'],
                             stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         with self.app.stdin:
             self.app.stdin.write(key)
@@ -182,9 +213,11 @@ class Desktop:
         else:
             raise RuntimeError('Claude не подтвердил штатный прокси. Сеанс закрыт.')
         if TEST:
-            self.test()
+            if not self.claude_connected.wait(25):
+                raise RuntimeError('Нет подтверждения от Claude Desktop.')
+            say('PASS Claude Desktop opened only after SSH recovery, managed proxy pinned, HTTPS CONNECT observed')
             return
-        self.viewer = Viewer(self.vm + ['exec', '-i', self.name], HERE / 'viewer', self.online)
+        self.viewer = Viewer(self.vm + ['exec', '-i', self.cid], HERE / 'viewer', self.online)
         say('URL ' + self.viewer.start())
         self.monitor()
 
@@ -200,11 +233,13 @@ class Desktop:
             if not self.viewer.shown.is_set() and time.monotonic() - started > 35:
                 raise RuntimeError('Не удалось подключить локальное окно Claude.')
             self.tunnel.check()
+            if self.tools:
+                self.tools.check()
 
-    def test(self):
-        if not self.claude_connected.wait(25):
-            raise RuntimeError('Нет подтверждения от Claude Desktop.')
-        say('PASS Claude Desktop opened, managed proxy pinned, Claude HTTPS CONNECT observed')
+    def test_isolation(self):
+        # Test loss *before* starting Claude. Never launch any vendor process on a detached guest.
+        if self.app is not None:
+            raise RuntimeError('Нельзя отключить туннель при работающем Claude Desktop.')
         ip = self.curl('https://api.ipify.org/')
         ipaddress.ip_address(ip)
         say('HTTPS egress ' + ip)
@@ -219,12 +254,14 @@ class Desktop:
         self.run('python3', '-I', '/opt/check.py')
         say('PASS Desktop detached, request failed, direct routes still unavailable')
         self.tunnel.start()
-        if self.app.poll() is not None or self.curl('https://api.ipify.org/') != ip:
+        if self.curl('https://api.ipify.org/') != ip:
             raise RuntimeError('Не удалось подтвердить восстановление.')
-        say('PASS minibrowser tunnel reacquired, same Claude process and IP')
+        say('PASS minibrowser tunnel reacquired, same IP before application launch')
 
     def close(self):
         self.quit.set()
+        if self.tools:
+            self.tools.close()
         if self.companion:
             self.companion.close()
         if self.viewer:
@@ -233,8 +270,6 @@ class Desktop:
             with contextlib.suppress(Exception):
                 self.run('pkill', '-TERM', '-o', '-x', 'claude-desktop', timeout=3, check=False)
                 self.app.wait(3)
-        if self.tunnel:
-            self.tunnel.stop()
         if self.container:
             with contextlib.suppress(Exception):
                 tag = output(self.vm + ['inspect', '--format', '{{index .Config.Labels "local.claudeus.session"}}', self.name], timeout=4)
@@ -245,6 +280,8 @@ class Desktop:
             for p in (self.app, self.container):
                 with contextlib.suppress(Exception):
                     transport.terminate(p)
+        if self.tunnel:
+            self.tunnel.stop()
 
 
 def choose(args):
@@ -293,7 +330,9 @@ def main():
     if not TEST:
         def lifetime():
             for line in sys.stdin:
-                if d.companion:
+                if d.tools and line.startswith(('FOLDER ', 'WRITE ', 'TAB', 'REVOKE', 'SCREEN', 'FRAME ')):
+                    d.tools.action(line.strip())
+                elif d.companion:
                     d.companion.action(line.strip())
             d.quit.set()
         threading.Thread(target=lifetime, daemon=True).start()

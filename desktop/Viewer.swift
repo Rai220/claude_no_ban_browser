@@ -10,6 +10,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private let spinner = NSProgressIndicator()
     private var window: NSWindow!
     private var web: WKWebView?
+    private var access: MacAccess?
     private var page: URL?
     private var quitting = false
     private var failed = false
@@ -119,6 +120,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let rect = NSRect(x: 0, y: 0, width: min(1200, screen.width - 50), height: min(820, screen.height - 65))
         window = NSWindow(contentRect: rect, styleMask: [.titled,.closable,.miniaturizable,.resizable],
                           backing: .buffered, defer: false)
+        access = MacAccess(main: menu, window: window) { [weak self] line in self?.send(line) }
         window.isReleasedWhenClosed = false
         window.title = name
         window.delegate = self
@@ -222,6 +224,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     if line.hasPrefix("STATUS ") { status.stringValue = String(line.dropFirst(7)) }
                     if line.hasPrefix("ERROR ") { fail(String(line.dropFirst(6))) }
                     if line.hasPrefix("CHOOSE ") { choose(String(line.dropFirst(7))) }
+                    if line.hasPrefix("TOOLS ") || line.hasPrefix("SNAPSHOT ") || line.hasPrefix("CONFIRM ") || line.hasPrefix("PROFILE ") {
+                        access?.handle(line)
+                    }
                     if line.hasPrefix("PROFILE ") {
                         window.title = "Claude US · " + String(line.dropFirst(8))
                         profileItem.title = "Открыть Claude в minibrowser · " + String(line.dropFirst(8))

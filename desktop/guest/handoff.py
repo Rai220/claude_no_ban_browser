@@ -1,6 +1,7 @@
 """Linux xdg-open adapter. The guest never opens a port or accesses host files."""
 import os
 import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -54,6 +55,8 @@ def deliver():
     pid = int(Path('/tmp/claude.pid').read_text())
     if not Path(f'/proc/{pid}/exe').samefile('/usr/lib/claude-desktop/claude-desktop'):
         return 1
+    subprocess.run(['/usr/bin/python3', '-I', '/opt/check.py', '--launch'],
+                   check=True, timeout=20, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
     os.execv('/usr/bin/claude-desktop', ['claude-desktop', url])
 
 

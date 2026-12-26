@@ -80,8 +80,28 @@ pub fn desktop_link(menu: &Menu, linked: bool) {
         (true, None) => {
             let item = MenuItem::with_id("desktop_open", "Открыть Claude US", true, None);
             let _ = app.insert(&item, 3);
+            let sharing = MenuItem::with_id("desktop_tab", TAB_START, true, None);
+            let _ = app.insert(&sharing, 4);
         }
-        (false, Some(index)) => { app.remove_at(index); }
+        (false, Some(index)) => {
+            app.remove_at(index);
+            if let Some(i) = app.items().iter().position(|item| item.id().0 == "desktop_tab") {
+                app.remove_at(i);
+            }
+        }
         _ => {}
+    }
+}
+
+#[cfg(target_os = "macos")]
+const TAB_START: &str = "Разрешить Claude доступ к этой вкладке…";
+
+#[cfg(target_os = "macos")]
+pub fn tab_grant(menu: &Menu, active: bool) {
+    let items = menu.items();
+    let Some(app) = items.first().and_then(|item| item.as_submenu()) else { return; };
+    let items = app.items();
+    if let Some(item) = items.iter().find(|item| item.id().0 == "desktop_tab").and_then(|item| item.as_menuitem()) {
+        item.set_text(if active { "Остановить доступ Claude к вкладке" } else { TAB_START });
     }
 }

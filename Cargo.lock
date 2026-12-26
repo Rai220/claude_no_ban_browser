@@ -1385,6 +1385,7 @@ dependencies = [
 name = "minibrowser"
 version = "0.3.0"
 dependencies = [
+ "block2",
  "chacha20poly1305",
  "dirs",
  "getrandom 0.2.17",
