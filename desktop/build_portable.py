@@ -151,12 +151,13 @@ def build(package, data, machine):
 
 
 def main():
+    sys.path.insert(0, str(HERE))
+    import runtime
+    runtime.console_utf8()
     parser = argparse.ArgumentParser(description='Собрать локальный образ Claude Desktop для Podman.')
     parser.add_argument('deb', type=Path, help=f'Локальный пакет {VERSION} (arm64 или amd64)')
     args = parser.parse_args()
     os.umask(0o077)
-    sys.path.insert(0, str(HERE))
-    import runtime
     try:
         build(args.deb, runtime.data_dir(), runtime.machine)
     except (OSError, ValueError, RuntimeError, sp.SubprocessError, tarfile.TarError) as exc:

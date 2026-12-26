@@ -20,6 +20,14 @@ PAIR = {'profile': 'Demo', 'country': 'US', 'timezone': 'America/New_York', 'sto
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_redirected_legacy_console(self):
+        output = io.BytesIO()
+        legacy = io.TextIOWrapper(output, encoding='cp1252')
+        with patch.object(sys, 'stdout', legacy), patch.object(sys, 'stderr', legacy):
+            runtime.console_utf8()
+            print('Профиль ОАЭ', flush=True)
+        self.assertIn('Профиль ОАЭ', output.getvalue().decode('utf-8'))
+
     def test_windows_loopback_vm_only(self):
         machine = {'Name': runtime.VM, 'SSHConfig': {'Port': 59874, 'RemoteUsername': 'user'}}
         def route(url):

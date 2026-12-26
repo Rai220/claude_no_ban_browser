@@ -21,7 +21,8 @@ def stage(dest):
 
 def main():
     sys.path.insert(0, str(SHARED))
-    from runtime import machine
+    from runtime import console_utf8, machine
+    console_utf8()
 
     vm = machine()
     os.umask(0o077)

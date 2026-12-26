@@ -11,6 +11,13 @@ from urllib.parse import urlsplit
 VM = 'podman-machine-default'
 
 
+def console_utf8():
+    # Python -I ignores PYTHONUTF8; redirected Windows streams may use cp1252.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
+
+
 def data_dir():
     if sys.platform == 'darwin':
         return Path.home() / 'Library/Application Support/minibrowser-desktop'

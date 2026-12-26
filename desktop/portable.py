@@ -117,6 +117,7 @@ def run(opts):
 
 
 def main():
+    runtime.console_utf8()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', help='Имя SSH-профиля minibrowser')
     parser.add_argument('--workspace', type=Path, help='Папка для /workspace, по умолчанию только чтение')

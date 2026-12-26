@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'desktop')]
 import bridge
 from build import PIN
-from runtime import machine
+from runtime import console_utf8, machine
 import transport
 
 PRESETS = {'us': ('us_harness', 'US'), 'uae': ('uae_harness', 'AE')}
@@ -260,6 +260,7 @@ def main(args):
 
 
 if __name__ == '__main__':
+    console_utf8()
     def interrupt(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
