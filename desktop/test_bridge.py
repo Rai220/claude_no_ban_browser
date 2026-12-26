@@ -115,7 +115,7 @@ class Session(unittest.IsolatedAsyncioTestCase):
             await loop.sock_sendall(peer, b'downstream')
             peer.shutdown(socket.SHUT_WR)
             await asyncio.wait_for(task, 3)
-            dial.assert_called_once_with(tunnel, 'Other.Example.ORG.', 443)
+            dial.assert_called_once_with(tunnel, 'Other.Example.ORG.', 443, ssh_only=False)
             notify.assert_called_once_with('other.example.org', 443)
             self.assertEqual([call.args for call in link.send.await_args_list],
                              [(2, bridge.OK), (2, b'downstream'), (2, b'')])

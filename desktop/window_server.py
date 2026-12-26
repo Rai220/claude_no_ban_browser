@@ -2,12 +2,14 @@
 import base64
 import contextlib
 import http.server
-import os
+import time
 from pathlib import Path
 import secrets
 import select
 import subprocess
 import threading
+
+from bridge import pipe_socket
 
 
 class Viewer(http.server.ThreadingHTTPServer):
@@ -25,6 +27,7 @@ class Viewer(http.server.ThreadingHTTPServer):
         self.display = threading.Lock()
         self.stop = threading.Event()
         self.shown = threading.Event()
+        self.disconnected = None
 
     def start(self):
         threading.Thread(target=self.serve_forever, daemon=True).start()
@@ -101,22 +104,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            'Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n'
                            'Sec-WebSocket-Key: ' + key + '\r\n\r\n')
                 self.connection.settimeout(20)
-                proc.stdin.write(request.encode('ascii'))
-                while not server.stop.is_set():
-                    ready, _, _ = select.select([self.connection, proc.stdout], [], [], .5)
-                    for channel in ready:
-                        if channel is proc.stdout:
-                            chunk = os.read(channel.fileno(), 65536)
+                with pipe_socket(proc) as pipe:
+                    pipe.sendall(request.encode('ascii'))
+                    server.disconnected = None
+                    while not server.stop.is_set():
+                        ready, _, _ = select.select([self.connection, pipe], [], [], .5)
+                        for channel in ready:
+                            chunk = channel.recv(65536)
                             if not chunk:
                                 return
-                            self.connection.sendall(chunk)
-                            server.shown.set()
-                        else:
-                            chunk = memoryview(self.connection.recv(65536))
-                            if not chunk:
-                                return
-                            while chunk:
-                                chunk = chunk[os.write(proc.stdin.fileno(), chunk):]
+                            if channel is pipe:
+                                self.connection.sendall(chunk)
+                                server.shown.set()
+                            else:
+                                pipe.sendall(chunk)
             finally:
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
@@ -129,4 +130,5 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         proc.wait()
                 proc.stdout.close()
         finally:
+            server.disconnected = time.monotonic()
             server.display.release()

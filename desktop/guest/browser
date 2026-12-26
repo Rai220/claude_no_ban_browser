@@ -3,7 +3,9 @@ set -eu
 # No URL is passed to any macOS command line.
 case "${1-}" in
     https://claude.com/cai/login/app-google-auth*|https://claude.ai/login/app-google-auth*)
-        /usr/bin/python3 -I /opt/handoff.py open "$1" && exit 0
+        if [ "${MB_PORTABLE:-0}" != 1 ]; then
+            /usr/bin/python3 -I /opt/handoff.py open "$1" && exit 0
+        fi
         ;;
     http://*|https://*) ;;
     *) exit 2 ;;

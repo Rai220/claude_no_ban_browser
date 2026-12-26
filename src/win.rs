@@ -17,10 +17,19 @@ use windows_sys::Win32::{
 
 #[cfg(not(debug_assertions))]
 pub fn attach_console() {
-    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-    // При запуске из терминала сохраняем --help и --list-*. Двойной клик
-    // в Проводнике не должен открывать второе, консольное окно.
-    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE},
+    };
+    // GUI-процесс без консоли всё равно получает каналы, переданные родителем
+    // через STARTF_USESTDHANDLES. Не заменяем их при работе в режиме помощника.
+    // SAFETY: заимствуем стандартный дескриптор только для проверки наличия.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
 }
 
 pub fn is_linked(path: &Path, meta: &Metadata) -> io::Result<bool> {

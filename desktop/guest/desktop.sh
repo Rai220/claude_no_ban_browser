@@ -8,6 +8,12 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
         export GSETTINGS_SCHEMA_DIR
         cd -- "$MAC_HOME"
     fi
+    if [ "${MB_PORTABLE:-0}" = 1 ] && [ -d /workspace ]; then
+        if [ ! -e "$HOME/Workspace" ] && [ ! -L "$HOME/Workspace" ]; then
+            ln -s /workspace "$HOME/Workspace"
+        fi
+        cd /workspace
+    fi
     exec dbus-run-session -- /bin/sh /opt/desktop.sh
 fi
 # All sockets live inside a network namespace containing only lo.

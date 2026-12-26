@@ -1,0 +1,13 @@
+# Source-only. Build contexts, local settings, vendor programs and output stay private.
+*
+!.gitignore
+!README.md
+!Containerfile
+!build.py
+!launch.py
+!guest.py
+!test_cli.py
+!claude_us
+!claude_uae
+!claude_us.ps1
+!claude_uae.ps1

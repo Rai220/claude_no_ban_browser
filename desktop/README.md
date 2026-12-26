@@ -1,5 +1,7 @@
 # Claude US и minibrowser на Mac
 
+Для Linux, Windows и Mac с Intel используйте [переносимый запуск Desktop](PORTABLE.md). Ниже описаны дополнительные возможности оболочки macOS на Apple Silicon. Для работы из терминала есть [отдельная инструкция по CLI](../cli/README.md).
+
 Claude US показывает [официальный Claude Desktop для Linux ARM64](https://code.claude.com/docs/en/desktop-linux) в окне macOS. Приложение работает в локальном контейнере Podman. Список туннелей, настройки SSH, ключи и проверку страны предоставляет установленный minibrowser.
 
 ## Выбор туннеля

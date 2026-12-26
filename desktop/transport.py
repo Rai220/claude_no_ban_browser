@@ -10,8 +10,11 @@ import threading
 import time
 import uuid
 
-BROWSER = Path('/Applications/minibrowser.app/Contents/MacOS/minibrowser')
-DATA = Path.home() / 'Library/Application Support/Claude US'
+from runtime import browser_binary, data_dir
+import sys
+
+BROWSER = browser_binary()
+DATA = Path.home() / 'Library/Application Support/Claude US' if sys.platform == 'darwin' else data_dir()
 
 
 def identity(pair):
@@ -43,7 +46,7 @@ def profiles():
             raise ValueError()
         return sorted(rows, key=lambda row: row['profile'].lower())
     except (OSError, sp.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise RuntimeError('Обновите minibrowser с поддержкой туннелей Claude US в /Applications.') from exc
+        raise RuntimeError('Нужна сборка minibrowser с поддержкой туннелей. Проверьте MINIBROWSER_BIN.') from exc
 
 
 def load_pair(name, store_id=None):

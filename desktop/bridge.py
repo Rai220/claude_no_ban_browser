@@ -2,6 +2,8 @@
 import asyncio
 import contextlib
 import ipaddress
+import os
+import threading
 import re
 import socket
 import struct
@@ -77,12 +79,12 @@ def public_addresses(host, port):
     return addresses
 
 
-def connect(tunnel, host, port):
+def connect(tunnel, host, port, *, ssh_only=False):
     via = route(host)
     if via == 'blocked':
         raise ValueError('Blocked destination')
     host = host.lower().removesuffix('.')
-    if via == 'ssh':
+    if ssh_only or via == 'ssh':
         return socks(tunnel, host, port)
 
     deadline = time.monotonic() + 20
@@ -141,7 +143,8 @@ def socks(tunnel, host, port):
 
 
 class Link(asyncio.Protocol):
-    def __init__(self, tunnel, on_connect):
+    def __init__(self, tunnel, on_connect, *, ssh_only=False):
+        self.ssh_only = ssh_only
         self.tunnel = tunnel
         self.on_connect = on_connect
         self.streams = {}
@@ -165,6 +168,8 @@ class Link(asyncio.Protocol):
             self.out.write(HEADER.pack(channel, ACK))
         else:
             self.out.write(HEADER.pack(channel, len(data)) + data)
+        if isinstance(self.out, asyncio.StreamWriter):
+            await self.out.drain()
 
     async def relay(self, channel, queue, credits, reader, writer):
         async def transmit():
@@ -206,7 +211,7 @@ class Link(asyncio.Protocol):
             else:
                 try:
                     host, port = destination(request)
-                    s = await asyncio.to_thread(connect, self.tunnel, host, port)
+                    s = await asyncio.to_thread(connect, self.tunnel, host, port, ssh_only=self.ssh_only)
                     reader, writer = await asyncio.open_connection(sock=s)
                     self.on_connect(host.lower().removesuffix('.'), port)
                 except (ValueError, OSError, KeyError, RuntimeError):
@@ -241,14 +246,18 @@ class Link(asyncio.Protocol):
         self.next_id = self.next_id % (OPEN - 1) + 1
         self.start(self.next_id, reader=reader, writer=writer)
 
-    async def run(self, src, dst):
+    async def run(self, src, dst, peer=None):
         self.writable = asyncio.Event()
         self.writable.set()
         self.source = asyncio.StreamReader()
 
         loop = asyncio.get_running_loop()
-        incoming, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(self.source), src)
-        self.out, _ = await loop.connect_write_pipe(lambda: self, dst)
+        if peer is not None:
+            incoming = None
+            self.source, self.out = await asyncio.open_connection(sock=peer)
+        else:
+            incoming, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(self.source), src)
+            self.out, _ = await loop.connect_write_pipe(lambda: self, dst)
         listener = None
         try:
             if self.tunnel is None:
@@ -284,14 +293,63 @@ class Link(asyncio.Protocol):
         finally:
             if listener:
                 listener.close()
-            incoming.close()
+            if incoming:
+                incoming.close()
             self.out.close()
 
 
-def serve(proc, tunnel, on_connect):
+@contextlib.contextmanager
+def pipe_socket(proc):
+    """Adapt anonymous child pipes to a socket for Windows select and asyncio."""
+    local, remote = socket.socketpair()
+
+    def from_child():
+        try:
+            while data := os.read(proc.stdout.fileno(), 65536):
+                remote.sendall(data)
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                remote.shutdown(socket.SHUT_WR)
+
+    def to_child():
+        try:
+            while data := remote.recv(65536):
+                pending = memoryview(data)
+                while pending:
+                    n = os.write(proc.stdin.fileno(), pending)
+                    if not n:
+                        return
+                    pending = pending[n:]
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+            with contextlib.suppress(OSError):
+                remote.shutdown(socket.SHUT_RDWR)
+
+    for fn in (from_child, to_child):
+        threading.Thread(target=fn, daemon=True).start()
+    try:
+        yield local
+    finally:
+        for sock in (local, remote):
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+
+
+def serve(proc, tunnel, on_connect, *, ssh_only=False):
     if tunnel is None:
         raise ValueError("SSH tunnel required")
-    asyncio.run(Link(tunnel, on_connect).run(proc.stdout, proc.stdin))
+    link = Link(tunnel, on_connect, ssh_only=ssh_only)
+    if sys.platform == 'win32':
+        with pipe_socket(proc) as peer:
+            asyncio.run(link.run(None, None, peer))
+    else:
+        asyncio.run(link.run(proc.stdout, proc.stdin))
 
 
 if __name__ == "__main__":

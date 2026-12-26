@@ -37,12 +37,10 @@ fn choice(profile: &Profile) -> Option<Choice> {
     {
         return None;
     }
-    let timezone = profile.identity.as_ref().map_or("UTC", |id| id.timezone.as_str());
-    // Не предлагаем Desktop неизвестный пояс, при котором libc могла бы
-    // незаметно перейти на системное время. Синтаксис проверен в validate().
-    if !std::path::Path::new("/usr/share/zoneinfo").join(timezone).is_file() {
-        return None;
-    }
+    let name = profile.identity.as_ref().map_or("UTC", |id| id.timezone.as_str());
+    // На Windows нет системной /usr/share/zoneinfo. Для любой ОС отдаём точное
+    // написание IANA, чтобы путь в Linux-контейнере совпадал с учётом регистра.
+    let (timezone, _) = jiff_tzdb::get(name)?;
     Some(Choice {
         profile: profile.name.clone(),
         store_id: profile.store_id.clone(),
@@ -86,13 +84,13 @@ fn send(message: impl Serialize) -> bool {
         && out.flush().is_ok()
 }
 
-fn watch_parent() -> Arc<AtomicBool> {
+fn watch_parent(mut input: impl Read + Send + 'static) -> Arc<AtomicBool> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let signal = shutdown.clone();
     let owner = thread::current();
     thread::spawn(move || {
         // Канал однонаправленный. И EOF, и явная команда закрытия завершают сеанс.
-        let _ = io::stdin().read(&mut [0]);
+        let _ = input.read(&mut [0]);
         signal.store(true, Ordering::Release);
         owner.unpark();
     });
@@ -125,7 +123,7 @@ fn run(name: &str, store_id: &str) {
         send(Status::Invalid);
         return;
     };
-    let shutdown = watch_parent();
+    let shutdown = watch_parent(io::stdin());
     let cancelled = || shutdown.load(Ordering::Acquire);
     let mut tunnel: Option<Tunnel> = None;
     let mut route = None;
@@ -249,7 +247,7 @@ mod tests {
         assert_eq!(choice(&p).unwrap().timezone, "America/New_York");
         p.identity.as_mut().unwrap().timezone = "Unknown/Invalid".into();
         assert!(choice(&p).is_none());
-        p.identity.as_mut().unwrap().timezone = "Asia/Dubai".into();
+        p.identity.as_mut().unwrap().timezone = "asia/dubai".into();
         assert_eq!(choice(&p).unwrap().timezone, "Asia/Dubai");
         p.identity.as_mut().unwrap().timezone = "/etc/localtime".into();
         assert!(choice(&p).is_none());
@@ -280,6 +278,14 @@ mod tests {
         other = p.clone();
         other.proxy.host = "other.invalid".into();
         assert!(!matches(&p, &other));
+    }
+
+    #[test]
+    fn parent_eof_or_explicit_close_releases_lease() {
+        for input in [&b""[..], &b"close\n"[..]] {
+            let flag = watch_parent(input);
+            assert!(crate::flock::eventually(|| flag.load(Ordering::Acquire)));
+        }
     }
 
     #[test]

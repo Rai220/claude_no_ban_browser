@@ -11,7 +11,6 @@
 
 mod browser;
 mod desktop;
-#[cfg(target_os = "macos")]
 mod desktop_tunnel;
 #[cfg(windows)]
 mod win;
@@ -81,6 +80,9 @@ minibrowser --profile ИМЯ [URL]   сразу открыть профиль
 minibrowser --profile ИМЯ --proxy URL [--preset КОД]
                                   создать профиль (или сменить его прокси/страну)
 minibrowser --list-profiles | --list-presets | --version
+minibrowser --desktop-profiles     список SSH-профилей для CLI и Desktop (JSON)
+minibrowser --desktop-tunnel ИМЯ STORE_ID
+                                  держать туннель до закрытия stdin (статус в stdout)
 
   --proxy   ssh://[user@]сервер[:порт] — браузер сам поднимет SSH-туннель
             (ключ — из ~/.ssh/config/ssh-agent), или socks5://хост:порт, http://хост:порт
@@ -182,9 +184,11 @@ fn main() {
     #[cfg(target_os = "linux")]
     // Создаём данные браузера с доступом только для текущего пользователя.
     unsafe { libc::umask(0o077) };
+    let raw: Vec<String> = std::env::args().collect();
     #[cfg(all(windows, not(debug_assertions)))]
-    if std::env::args().skip(1).any(|arg| matches!(arg.as_str(),
-        "--help" | "-h" | "-V" | "--version" | "--list-profiles" | "--list-presets")) {
+    if raw.iter().skip(1).any(|arg| matches!(arg.as_str(),
+        "--help" | "-h" | "-V" | "--version" | "--list-profiles" | "--list-presets"
+        | "--desktop-profiles" | "--desktop-tunnel")) {
         crate::win::attach_console();
     }
     let fail = |code: i32| {
@@ -193,12 +197,10 @@ fn main() {
             std::process::exit(code)
         }
     };
-    // Режим ProxyCommand для ssh: соединение с сервером через заданный интерфейс.
-    let raw: Vec<String> = std::env::args().collect();
-    #[cfg(target_os = "macos")]
     if desktop_tunnel::handle(&raw[1..]) {
         return;
     }
+    // Режим ProxyCommand для ssh: соединение с сервером через заданный интерфейс.
     if raw.get(1).map(String::as_str) == Some("--ssh-transport") && raw.len() == 5 {
         tunnel::run_transport(&raw[2], &raw[3], &raw[4]);
     }

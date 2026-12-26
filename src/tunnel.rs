@@ -266,11 +266,10 @@ fn read_state(id: &str) -> Option<State> {
     serde_json::from_str(&fs::read_to_string(tunnels_dir().join(format!("{id}.json"))).ok()?).ok()
 }
 
-fn write_state(id: &str, s: &State) {
-    let _ = fs::write(
-        tunnels_dir().join(format!("{id}.json")),
-        serde_json::to_string(s).unwrap_or_default(),
-    );
+fn write_state(id: &str, s: &State) -> Result<(), String> {
+    let data = serde_json::to_vec(s).map_err(|e| e.to_string())?;
+    fs::write(tunnels_dir().join(format!("{id}.json")), data)
+        .map_err(|e| format!("не удалось сохранить состояние SSH: {e}"))
 }
 
 #[cfg(unix)]
@@ -345,10 +344,26 @@ impl Tunnel {
             // Отмечаемся как пользователь туннеля — под той же блокировкой, чтобы
             // закрывающееся окно не погасило только что переиспользованный ssh.
             // Общая блокировка файла снимется ОС и при падении процесса.
-            crate::flock::shared(&users).map_err(|e| e.to_string())
+            if let Err(e) = crate::flock::shared(&users) {
+                t.cancel_start();
+                return Err(e.to_string());
+            }
+            Ok(())
         })?;
         t.users = Some(users);
         Ok(t)
+    }
+
+    // Пока удерживаем блокировку запуска, этот новый дочерний процесс
+    // не успели взять другие клиенты. Чужой переиспользуемый SSH не трогаем.
+    fn cancel_start(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if read_state(&self.id).is_some_and(|s| s.pid == child.id() as i32) {
+                let _ = fs::remove_file(tunnels_dir().join(format!("{}.json", self.id)));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Вызывается под глобальной блокировкой: переиспользовать или запустить ssh.
@@ -386,11 +401,7 @@ impl Tunnel {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
             if cancelled() || Instant::now() > deadline {
-                // Этот SSH ещё не опубликован и не мог быть взят другим окном.
-                if let Some(mut child) = self.child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+                self.cancel_start();
                 return Err(if cancelled() { "подключение отменено".into() }
                            else { format!("SSH-туннель не поднялся за {} с: {}", START_TIMEOUT.as_secs(), log_tail(&log)) });
             }
@@ -405,7 +416,10 @@ impl Tunnel {
             }
             std::thread::sleep(Duration::from_millis(150));
         }
-        write_state(&self.id, &State { pid, port });
+        if let Err(e) = write_state(&self.id, &State { pid, port }) {
+            self.cancel_start();
+            return Err(e);
+        }
         self.port = port;
         Ok(())
     }

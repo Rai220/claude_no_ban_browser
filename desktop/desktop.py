@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Claude US desktop. Isolated guest with split HTTPS CONNECT routing over stdio."""
 import contextlib
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,13 +15,12 @@ import time
 HERE = Path(__file__).resolve().parent
 HOME = Path.home()
 DATA = HOME / 'Library/Application Support/Claude US'
-PODMAN = '/opt/homebrew/bin/podman'
-VM = 'podman-machine-default'
 SSH_CHECK = 'https://downloads.claude.ai/claude-desktop/key.asc'
 DIRECT_CHECK = 'https://example.com/'
 TEST = sys.argv[1:2] == ['--network-test']
 os.umask(0o077)
-os.environ['PATH'] = '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+if __name__ == '__main__' and sys.platform == 'darwin':
+    os.environ['PATH'] = '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
 for key in list(os.environ):
     if key.lower().endswith('_proxy') or key.startswith(('CONTAINER_', 'DOCKER_', 'PODMAN_')):
         os.environ.pop(key)
@@ -32,7 +30,9 @@ from window_server import Viewer
 import transport
 import mac_home
 from companion import Companion
-from mac_tools import MacTools
+import runtime
+if sys.platform == 'darwin':
+    from mac_tools import MacTools
 
 
 _stdout_lock = threading.Lock()
@@ -49,34 +49,15 @@ def output(cmd, timeout=20, check=True):
     return r.stdout.decode('utf8', 'replace').strip()
 
 
-def machine():
-    def inspect():
-        return json.loads(output([PODMAN, 'machine', 'inspect', VM]))[0]
-    info = inspect()
-    if info['State'] == 'stopped':
-        say('STATUS Запускаю локальную машину Podman…')
-        output([PODMAN, 'machine', 'start', VM], timeout=120)
-    for _ in range(60):
-        info = inspect()
-        if info['State'] == 'running':
-            break
-        time.sleep(.5)
-    if info['Rootful'] or info['State'] != 'running' or info['Name'] != VM:
-        raise RuntimeError('Требуется локальная машина Podman в режиме rootless.')
-    sock = Path(info['ConnectionInfo']['PodmanSocket']['Path'])
-    if not sock.is_socket() or sock.stat().st_uid != os.getuid():
-        raise RuntimeError('Локальный сокет Podman недоступен.')
-    return [PODMAN, '--url', 'unix://' + str(sock)]
-
-
-def keyring_key(file):
+def keyring_key(file, temporary=False):
     # A generated unlock key for this Linux profile only. Pass via a pipe once.
-    if TEST:
+    if temporary:
         return secrets.token_hex(32).encode()
     if not file.exists():
         with file.open('xb') as f:
             f.write(secrets.token_hex(32).encode())
-    if file.is_symlink() or file.stat().st_uid != os.getuid() or file.stat().st_mode & 0o077:
+    if (file.is_symlink() or not file.is_file() or file.stat().st_nlink != 1 or
+            (os.name != 'nt' and (file.stat().st_uid != os.getuid() or file.stat().st_mode & 0o077))):
         raise RuntimeError('Неверные права на локальный ключ профиля Claude US.')
     key = file.read_bytes()
     if not re.fullmatch(b'[0-9a-f]{64}', key):
@@ -85,11 +66,19 @@ def keyring_key(file):
 
 
 class Desktop:
-    def __init__(self, pair):
+    def __init__(self, pair, *, portable=None, test=TEST):
         self.pair = pair
-        self.mac = mac_home.MacHome(pair, test=TEST)
-        self.name = ('claude-us-check-' if TEST else 'claude-us-desktop-') + transport.identity(pair)
-        self.volume, self.keyfile = transport.storage(pair)
+        self.portable = portable
+        self.test = test
+        self.share = portable.share if portable else mac_home.MacHome(pair, test=test)
+        self.root = portable.root if portable else HERE
+        tag = transport.identity(pair)
+        self.name = ('claude-us-check-' if test else 'claude-us-desktop-') + tag
+        if portable:
+            self.volume = 'minibrowser-gui-' + tag
+            self.keyfile = self.root / ('keyring-' + tag + '.key')
+        else:
+            self.volume, self.keyfile = transport.storage(pair)
         self.tunnel = self.companion = self.tools = None
         self.cid = None
         self.online = threading.Event()
@@ -122,10 +111,11 @@ class Desktop:
     def start(self):
         self.tunnel = transport.Tunnel(self.pair, self.quit, self.online)
         say('PROFILE ' + self.pair['profile'])
-        say('MAC-HOME ' + self.mac.mode + ' ' + self.mac.zone)
+        if not self.portable:
+            say('MAC-HOME ' + self.share.mode + ' ' + self.share.zone)
         say('STATUS Проверяю Podman и образ Claude Desktop…')
-        self.vm = machine()
-        image = (HERE / 'image-id').read_text().strip()
+        self.vm = runtime.machine()
+        image = (self.root / 'image-id').read_text().strip()
         if not re.fullmatch('[0-9a-f]{64}', image):
             raise RuntimeError('Не удалось проверить идентификатор образа.')
         output(self.vm + ['image', 'exists', image])
@@ -133,7 +123,7 @@ class Desktop:
             return
         say('STATUS Подключаюсь к туннелю minibrowser…')
         self.tunnel.start()
-        if TEST:
+        if self.test:
             say(f'minibrowser SOCKS on loopback port {self.tunnel.port}')
         if self.quit.is_set():
             return
@@ -145,8 +135,8 @@ class Desktop:
              '--network=none', '--hostname=' + self.name, '--http-proxy=false', '--read-only', '--init',
              '--cap-drop=all', '--cap-add=SYS_CHROOT', '--security-opt=no-new-privileges',
              '--shm-size=512m', '--pids-limit=1024', '--stop-timeout=3']
-        cmd += self.mac.args()
-        if TEST:
+        cmd += self.share.args()
+        if self.test:
             cmd += ['--tmpfs=/home/claude:rw,mode=1777']
         else:
             cmd += ['--volume=' + self.volume + ':/home/claude:U']
@@ -169,21 +159,28 @@ class Desktop:
         else:
             raise RuntimeError('Контейнер Claude US не запустился.')
         if (meta['HostConfig']['NetworkMode'] != 'none' or meta['HostConfig']['Privileged']
-                or not self.mac.check(meta, self.volume, test=TEST)):
+                or not self.share.check(meta, self.volume, test=self.test)):
             raise RuntimeError('Изоляция контейнера не подтверждена. Запуск остановлен.')
         if (meta.get('Image') != image or not re.fullmatch('[0-9a-f]{64}', meta.get('Id', ''))
                 or str(meta.get('Config', {}).get('User')) != '1000:1000'):
             raise RuntimeError('Образ или пользователь контейнера не совпадает с установленной версией.')
         self.cid = meta['Id']
         check = self.run('python3', '-I', '/opt/check.py')
-        if TEST:
+        if self.test:
             say(check)
         say('STATUS Проверяю HTTPS через туннель…')
         self.require_vendor_route()
-        if TEST:
+        if self.test:
             self.test_isolation()
         if self.quit.is_set():
             return
+        if not self.portable:
+            self.start_mac_services()
+        if self.quit.is_set():
+            return
+        self.start_app()
+
+    def start_mac_services(self):
         self.companion = Companion(self.vm + ['exec', '-i', self.cid], self.pair, self.online, self.quit, say)
         self.companion.start()
         self.tools = MacTools(self.vm + ['exec', '-i', self.cid], self.pair, self.online, self.quit, say)
@@ -194,15 +191,15 @@ class Desktop:
             self.tools.close()
             self.tools = None
             say('TOOLS unavailable')
-            if TEST:
+            if self.test:
                 raise
             say('NOTICE Инструменты Mac недоступны. Проверьте настройки локальных MCP в Claude.')
-        if self.quit.is_set():
-            return
+
+    def start_app(self):
         say('STATUS Запускаю Claude Desktop…')
         log = '/home/claude/.config/Claude/logs/main.log'
         offset = self.run('sh', '-c', 'stat -c %s ' + log + ' 2>/dev/null || echo 0')
-        key = keyring_key(self.keyfile)
+        key = keyring_key(self.keyfile, self.test)
         self.tunnel.check()
         if self.quit.is_set() or not self.online.is_set() or not self.link.is_alive() or self.container.poll() is not None:
             raise RuntimeError('Туннель недоступен. Claude не запущен.')
@@ -222,25 +219,32 @@ class Desktop:
                 break
         else:
             raise RuntimeError('Claude не подтвердил штатный прокси. Сеанс закрыт.')
-        if TEST:
+        if self.test:
             if not self.claude_connected.wait(25):
                 raise RuntimeError('Нет подтверждения от Claude Desktop.')
             say('PASS Claude Desktop opened only after SSH recovery, managed proxy pinned, HTTPS CONNECT observed')
             return
-        self.viewer = Viewer(self.vm + ['exec', '-i', self.cid], HERE / 'viewer', self.online)
-        say('URL ' + self.viewer.start())
+        self.viewer = Viewer(self.vm + ['exec', '-i', self.cid], self.root / 'viewer', self.online)
+        url = self.viewer.start()
+        if self.portable:
+            self.portable.show(url)
+        else:
+            say('URL ' + url)
         self.monitor()
 
     def monitor(self):
         started = time.monotonic()
         while not self.quit.wait(.35):
-            if self.container.poll() is not None or not self.link.is_alive() or self.companion.helper.poll() is not None:
+            if self.container.poll() is not None or not self.link.is_alive() or (self.companion and self.companion.helper.poll() is not None):
                 raise RuntimeError('Локальный канал закрыт. Прямой выход заблокирован.')
             if self.app.poll() is not None:
                 if self.app.returncode != 0:
                     raise RuntimeError('Claude Desktop неожиданно завершился.')
                 return
-            if not self.viewer.shown.is_set() and time.monotonic() - started > 35:
+            left = self.viewer.disconnected
+            if self.portable and left and time.monotonic() - left > 12:
+                return
+            if not self.viewer.shown.is_set() and time.monotonic() - started > (120 if self.portable else 35):
                 raise RuntimeError('Не удалось подключить локальное окно Claude.')
             self.tunnel.check()
             if self.tools:
@@ -342,7 +346,7 @@ def main():
         d = Desktop(pair)
         lock = (DATA / (d.name + '.lock')).open('a+')
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            runtime.claim(lock)
         except BlockingIOError:
             raise RuntimeError('Окно этого профиля уже открыто или завершает работу.') from None
     except (RuntimeError, ValueError, OSError) as exc:

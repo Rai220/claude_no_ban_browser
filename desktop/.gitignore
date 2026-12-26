@@ -39,3 +39,4 @@ releases/
 *.log
 __pycache__/
 .DS_Store
+!launch.cmd

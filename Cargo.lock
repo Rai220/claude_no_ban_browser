@@ -1230,6 +1230,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1390,6 +1396,7 @@ dependencies = [
  "dirs",
  "getrandom 0.2.17",
  "gtk",
+ "jiff-tzdb",
  "libc",
  "muda",
  "objc2",

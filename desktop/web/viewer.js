@@ -40,7 +40,7 @@ function connect() {
     rfb.addEventListener('clipboard', (e) => {
         if (Date.now() < copyUntil) {
             copyUntil = 0;
-            window.webkit.messageHandlers.clipboard.postMessage(e.detail.text);
+            window.webkit?.messageHandlers?.clipboard?.postMessage(e.detail.text);
         }
     });
 }
