@@ -69,8 +69,8 @@
       <label class="ssh">Пользователь</label><input class="ssh" id="fUser" placeholder="авто: из ~/.ssh/config или root" spellcheck="false">
       <label class="ssh">Ключ</label><input class="ssh" id="fKey" placeholder="авто: из ~/.ssh/config, ssh-agent, ~/.ssh/id_*" spellcheck="false">
       <label class="ssh"></label><div class="ssh sub" style="white-space:normal">Ключ копируется в зашифрованное хранилище браузера — потом ~/.ssh не нужен.</div>
-      <label class="ssh">В обход VPN</label>
-      <div class="row ssh" style="align-items:center">
+      <label class="ssh macOnly">В обход VPN</label>
+      <div class="row ssh macOnly" style="align-items:center">
         <label><input type="checkbox" id="fBypass"> соединяться с сервером через интерфейс</label>
         <input id="fIface" value="en0" size="6" spellcheck="false">
       </div>
@@ -100,6 +100,10 @@ function el(tag, attrs, ...kids) {
   return e;
 }
 
+window.isMac = true;
+if (!window.isMac) {
+  document.querySelectorAll('.macOnly').forEach(e => e.style.display = 'none');
+}
 let PRESETS = [];
 let lastJson = "";
 let confirmDelete = null;   // имя профиля, для которого показан запрос подтверждения

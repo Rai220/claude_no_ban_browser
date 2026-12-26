@@ -141,6 +141,9 @@ impl ProxySettings {
         if self.user.as_deref().is_some_and(bad) {
             return Err("недопустимые символы в имени пользователя".into());
         }
+        if !cfg!(target_os = "macos") && self.interface.is_some() {
+            return Err("привязка SSH к интерфейсу доступна только в macOS".into());
+        }
         if let Some(i) = &self.interface
             && !i.chars().all(|c| c.is_ascii_alphanumeric())
         {

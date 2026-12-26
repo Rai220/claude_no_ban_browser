@@ -65,15 +65,30 @@ fn random<const N: usize>() -> Result<[u8; N], String> {
 
 /// Создаёт файл с правами 0600 (на Unix) и записывает в него данные атомарно.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let tmp = path.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()));
     let mut o = OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::{READ_CONTROL, WRITE_DAC}};
+        o.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC).share_mode(0);
+    }
     let mut f = o.open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    f.write_all(bytes).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
-    drop(f);
-    fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let result = (|| {
+        #[cfg(windows)]
+        crate::win::restrict_to_owner(&f)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn cipher(dir: &Path) -> Result<XChaCha20Poly1305, String> {

@@ -7,7 +7,9 @@ use crate::passwords::{Credential, PasswordStore};
 use crate::profile::{Bookmark, Profile, ProfileLock, Session};
 use crate::proxy::ProxySettings;
 use crate::tunnel::Tunnel;
-use crate::{ENV_IDENTITY, geoip, js, menu, spawn_launcher, spawn_profile};
+#[cfg(target_os = "macos")]
+use crate::ENV_IDENTITY;
+use crate::{geoip, js, menu, spawn_launcher, spawn_profile};
 use serde_json::{Value, json};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -38,7 +40,6 @@ enum CheckTrigger {
 enum UserEvent {
     ToolbarIpc(String),
     Page(usize, PageEvent),
-    #[cfg(target_os = "macos")]
     PopupReady(usize),
     NetStatus(CheckTrigger, Result<NetOk, String>),
     Menu(String),
@@ -56,14 +57,10 @@ impl std::fmt::Debug for UserEvent {
                     PageEvent::PageLoad { started: true, .. } => "Started",
                     PageEvent::PageLoad { .. } => "Finished",
                     PageEvent::Title(_) => "Title",
-                    #[cfg(target_os = "macos")]
                     PageEvent::Close => "Close",
-                    #[cfg(not(target_os = "macos"))]
-                    PageEvent::OpenUrl(_) => "OpenUrl",
                 };
                 write!(f, "Page({id}, {kind})")
             }
-            #[cfg(target_os = "macos")]
             Self::PopupReady(id) => write!(f, "PopupReady({id})"),
             Self::NetStatus(trigger, status) => {
                 let state = if status.is_ok() { "ok" } else { "blocked" };
@@ -79,10 +76,7 @@ enum PageEvent {
     ContentIpc { frame_url: String, body: String },
     PageLoad { started: bool, url: String },
     Title(String),
-    #[cfg(target_os = "macos")]
     Close,
-    #[cfg(not(target_os = "macos"))]
-    OpenUrl(String),
 }
 
 /// Сеть в порядке: каким прокси пользоваться WebKit и какой внешний IP.
@@ -299,6 +293,8 @@ impl App {
     fn layout(&self) {
         let (w, h) = self.sizes();
         let th = if self.toolbar_full { h } else { self.toolbar_h.min(h) };
+        #[cfg(target_os = "linux")]
+        self.pages.layout.resize(&self.pages.window, &self.toolbar, th, self.toolbar_full);
         let _ = self.toolbar.set_bounds(Rect {
             position: LogicalPosition::new(0.0, 0.0).into(),
             size: LogicalSize::new(w, th).into(),
@@ -755,7 +751,6 @@ impl App {
         }
         match ev {
             UserEvent::ToolbarIpc(body) => self.on_toolbar(&body),
-            #[cfg(target_os = "macos")]
             UserEvent::PopupReady(id) => {
                 if let Some(tab) = self.pages.take_popup(id) && self.net == NetState::Ok {
                     self.tabs.push(tab);
@@ -781,12 +776,7 @@ impl App {
                         self.tabs[i].title = t;
                         self.push_tabs();
                     }
-                    #[cfg(target_os = "macos")]
                     PageEvent::Close => self.close_tab(i),
-                    #[cfg(not(target_os = "macos"))]
-                    PageEvent::OpenUrl(url) if origin_of(&url).is_some() => self.new_tab(url),
-                    #[cfg(not(target_os = "macos"))]
-                    PageEvent::OpenUrl(_) => {}
                 }
             }
             UserEvent::Activate => {
@@ -898,7 +888,6 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     let menu = menu::build(true);
     #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
-    crate::macos::set_app_icon();
     {
         let ev = events.clone();
         muda::MenuEvent::set_event_handler(Some(Arc::new(move |e: muda::MenuEvent| {
@@ -916,25 +905,33 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         .build(&event_loop)
         .expect("не удалось создать окно");
 
+    let layout = crate::desktop::Layout::new(&window, &menu)?;
+    crate::desktop::set_icon(&window);
     let toolbar = {
         let ev = events.clone();
-        WebViewBuilder::new()
+        let mut context = crate::desktop::local_context();
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_bounds(Rect {
                 position: LogicalPosition::new(0.0, 0.0).into(),
                 size: LogicalSize::new(w, TOOLBAR_HEIGHT).into(),
             })
-            .with_html(UI_HTML)
+            .with_html(crate::desktop::local_html(UI_HTML))
             // Свои страницы ничего не хранят — ничего и не пишется в ~/Library/WebKit.
             .with_incognito(true)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let _ = ev.send_event(UserEvent::ToolbarIpc(req.into_body()));
             })
             // Интерфейс браузера никогда не уходит в сеть.
-            .with_navigation_handler(|url| url.starts_with("about:"))
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .build_as_child(&window)
-            .expect("не удалось создать панель")
+            .with_navigation_handler(crate::desktop::local_navigation())
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+        layout.toolbar(builder, &window).map_err(|e| format!("не удалось создать панель: {e}"))?
     };
+
+    #[cfg(windows)]
+    crate::win::shortcuts(&toolbar, {
+        let ev = events.clone();
+        move |cmd| { let _ = ev.send_event(UserEvent::Menu(cmd.into())); }
+    })?;
 
     // Запросы лаунчера «показать окно» (кнопка «Открыть» у уже открытого профиля).
     {
@@ -952,7 +949,7 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     }
 
     let mut app = App {
-        pages: pages::Pages::new(window, events.clone(), &profile),
+        pages: pages::Pages::new(window, layout, events.clone(), &profile)?,
         toolbar,
         tabs: vec![Tab::new(url.unwrap_or_default())],
         active: 0,

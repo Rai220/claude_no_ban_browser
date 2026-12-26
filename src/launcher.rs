@@ -71,6 +71,9 @@ impl Launcher {
         let name = msg["name"].as_str().unwrap_or("").to_string();
         match msg["cmd"].as_str().unwrap_or("") {
             "ready" => {
+                if std::env::var_os("MINIBROWSER_DEBUG").is_some() {
+                    eprintln!("LauncherReady");
+                }
                 let presets: Vec<Value> = identity::presets()
                     .into_iter()
                     .map(|(title, id)| json!({ "name": title, "identity": id }))
@@ -155,6 +158,7 @@ impl Launcher {
         // Даже при повреждённом profile.json не оставляем пароли будущему
         // профилю с тем же именем. Общую старую папку WebKit не удаляем.
         PasswordStore::forget_profile(name)?;
+        #[cfg(target_os = "macos")]
         if let Ok(p) = &profile && p.check_storage().is_ok() {
             // Cookies/кэш прежних версий, ещё не перенесённые из ~/Library/WebKit.
             // Нынешние лежат в каталоге профиля и удаляются вместе с ним.
@@ -327,27 +331,36 @@ pub fn run() -> ! {
     let menu = menu::build(false);
     #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
-    crate::macos::set_app_icon();
     muda::MenuEvent::set_event_handler(Some(Arc::new(|_: muda::MenuEvent| {})));
 
     let window = WindowBuilder::new()
-        .with_title("minibrowser — профили")
+        .with_title(concat!("minibrowser ", env!("CARGO_PKG_VERSION"), " — профили"))
         .with_inner_size(tao::dpi::LogicalSize::new(760.0, 600.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(560.0, 420.0))
         .build(&event_loop)
         .expect("не удалось создать окно");
 
+    crate::desktop::set_icon(&window);
+    if std::env::var_os("MINIBROWSER_DEBUG").is_some() {
+        eprintln!("LauncherWindow");
+    }
     let view = {
         let ev = events.clone();
-        WebViewBuilder::new()
-            .with_html(HTML)
+        let mut context = crate::desktop::local_context();
+        let builder = WebViewBuilder::new_with_web_context(&mut context)
+            .with_html(crate::desktop::local_html(HTML))
+            .with_on_page_load_handler(|event, _| {
+                if std::env::var_os("MINIBROWSER_DEBUG").is_some() {
+                    eprintln!("LauncherPage(finished={})", matches!(event, wry::PageLoadEvent::Finished));
+                }
+            })
             .with_incognito(true)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
                 let _ = ev.send_event(Ev::Ipc(req.into_body()));
             })
-            .with_navigation_handler(|url| url.starts_with("about:"))
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .build(&window)
+            .with_navigation_handler(crate::desktop::local_navigation())
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+        crate::desktop::launcher(builder, &window)
             .expect("не удалось создать окно профилей")
     };
 

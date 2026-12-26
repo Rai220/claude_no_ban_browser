@@ -1,6 +1,8 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! minibrowser — минималистичный браузер на Rust.
 //!
-//! * Рендеринг HTML/CSS/JS — системный WebKit через `wry`.
+//! * Рендеринг HTML/CSS/JS — системный WebView через `wry`.
 //! * Первый экран — выбор профиля. Профиль = своё окно и процесс, обязательный
 //!   прокси, свои cookies, пароли, закладки и «личность» (страна, языки, пояс, гео).
 //! * Fail-closed: без прокси профиль не запускается; если прокси недоступен или
@@ -8,6 +10,9 @@
 //! * Пароли — в зашифрованном хранилище браузера.
 
 mod browser;
+mod desktop;
+#[cfg(windows)]
+mod win;
 mod flock;
 mod geoip;
 mod macos;
@@ -73,12 +78,12 @@ minibrowser                       экран выбора профиля
 minibrowser --profile ИМЯ [URL]   сразу открыть профиль
 minibrowser --profile ИМЯ --proxy URL [--preset КОД]
                                   создать профиль (или сменить его прокси/страну)
-minibrowser --list-profiles | --list-presets
+minibrowser --list-profiles | --list-presets | --version
 
   --proxy   ssh://[user@]сервер[:порт] — браузер сам поднимет SSH-туннель
             (ключ — из ~/.ssh/config/ssh-agent), или socks5://хост:порт, http://хост:порт
   --ssh-key путь к ключу SSH (иначе подбирается автоматически)
-  --via     интерфейс для соединения с SSH-сервером в обход VPN, напр. en0
+  --via     интерфейс для соединения с SSH-сервером (только macOS, напр. en0)
   --preset  страна/языки/пояс/гео из пресета: US, AE, GB, DE, …";
 
 fn parse_args() -> Result<Args, String> {
@@ -107,6 +112,10 @@ fn parse_args() -> Result<Args, String> {
                 for (name, p) in identity::presets() {
                     println!("{:<4} {name:<28} {}", p.country, p.summary());
                 }
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("minibrowser {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "-h" | "--help" => {
@@ -168,6 +177,14 @@ fn load_profile(name: &str, args: &Args) -> Result<Profile, String> {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    // Создаём данные браузера с доступом только для текущего пользователя.
+    unsafe { libc::umask(0o077) };
+    #[cfg(all(windows, not(debug_assertions)))]
+    if std::env::args().skip(1).any(|arg| matches!(arg.as_str(),
+        "--help" | "-h" | "-V" | "--version" | "--list-profiles" | "--list-presets")) {
+        crate::win::attach_console();
+    }
     let fail = |code: i32| {
         move |e: String| -> ! {
             eprintln!("ошибка: {e}");

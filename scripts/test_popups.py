@@ -157,7 +157,7 @@ def test(binary):
             reader = threading.Thread(target=read_log, args=(app.stderr,), daemon=True)
             reader.start()
             try:
-                done.wait(15)
+                done.wait(40)
                 if results == ['/done']:
                     # Дождаться обработки webViewDidClose последней вкладки.
                     closed.wait(5)

@@ -20,9 +20,6 @@ pub fn set_app_icon() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn set_app_icon() {}
-
 /// Сделать этот процесс активным (вызывается окном профиля по запросу лаунчера).
 #[cfg(target_os = "macos")]
 pub fn activate_self() {

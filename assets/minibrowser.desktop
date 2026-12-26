@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=minibrowser
+GenericName=Web Browser
+GenericName[ru]=Веб-браузер
+Comment=Browse with separate profiles and proxies
+Comment[ru]=Браузер с отдельными профилями и прокси
+Exec=minibrowser
+Icon=minibrowser
+Terminal=false
+Categories=Network;WebBrowser;
+StartupNotify=true

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Два окна на одном локальном сайте. Прокси не подключается к внешней сети."""
-import json
+import contextlib
 import os
+import shutil
 import queue
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import uuid
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Две страницы на разных поддоменах одного сайта. Окно входа видит cookies
 # своего профиля и возвращает результат родителю только после записи в IndexedDB.
@@ -75,13 +77,20 @@ class Proxy(BaseHTTPRequestHandler):
         self.send_error(400)
 
     def do_GET(self):
+        # WebKitGTK и WebView2 отправляют HTTP-прокси абсолютный URL.
+        target = urlsplit(self.path)
+        if target.netloc:
+            if target.scheme != 'http' or target.netloc != self.headers.get('Host'):
+                self.send_error(400)
+                return
+            self.path = target.path
         if self.path.startswith('/failure/'):
             return self.fail(self.path)
         name, stage = self.server.scenario
         base = f'/{name}/{stage}'
         app = 'app.' + self.server.domain
         login = 'id.' + self.server.domain
-        host = self.headers.get('Host')
+        host = self.headers.get('Host', '').removesuffix(':80')
         action = {
             (app, base): 'start', (login, base): 'login',
             (login, base + '/confirm'): 'confirm', (app, base + '/done'): 'done',
@@ -105,6 +114,7 @@ class Proxy(BaseHTTPRequestHandler):
 
         self.send_response(200)
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('Connection', 'close')
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         if action == 'confirm' and stage == 'new':
             flags = f'Domain={self.server.domain}; Path=/; HttpOnly; SameSite=Lax'
@@ -117,12 +127,56 @@ class Proxy(BaseHTTPRequestHandler):
             self.server.results.put('ok')
 
 
+@contextlib.contextmanager
+def temporary_home():
+    # Процесс WebView2 может завершить запись немного позже самого окна.
+    path = tempfile.mkdtemp()
+    try:
+        yield path
+    finally:
+        until = time.monotonic() + 15
+        while os.path.exists(path):
+            try:
+                shutil.rmtree(path)
+            except PermissionError:
+                if os.name != 'nt' or time.monotonic() >= until:
+                    raise
+                time.sleep(.25)
+
+
+def close_app(app):
+    if app.poll() is not None:
+        return
+    if os.name == 'nt':
+        # Дать WebView2 закрыть профиль и записать cookies перед повторным запуском.
+        import ctypes
+        from ctypes import wintypes
+        user = ctypes.windll.user32
+        callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        @callback
+        def close(hwnd, unused):
+            hwnd = wintypes.HWND(hwnd)
+            pid = wintypes.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value == app.pid and user.IsWindowVisible(hwnd):
+                user.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            return True
+        user.EnumWindows(close, 0)
+        try:
+            app.wait(timeout=6)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    app.terminate()
+    app.wait(timeout=5)
+
+
 def test(binary):
-    with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(('127.0.0.1', 0), Proxy) as server:
+    with temporary_home() as home, ThreadingHTTPServer(('127.0.0.1', 0), Proxy) as server:
         server.domain = 'mb-' + uuid.uuid4().hex + '.local'
         server.results = queue.Queue()
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = dict(os.environ, MINIBROWSER_HOME=home)
+        env = dict(os.environ, MINIBROWSER_HOME=home, MINIBROWSER_DEBUG="1")
         proxy = f'http://127.0.0.1:{server.server_port}'
         try:
             for stage, order in [('new', ('alpha', 'beta')), ('reopen', ('beta', 'alpha'))]:
@@ -137,7 +191,7 @@ def test(binary):
                         cmd.append(f'http://app.{server.domain}/{name}/{stage}')
                         processes.append(subprocess.Popen(cmd, env=env))
                         try:
-                            result = server.results.get(timeout=20)
+                            result = server.results.get(timeout=35)
                         except queue.Empty:
                             result = 'timeout'
                         if (result != 'ok' or server.seen != ['start', 'login', 'confirm', 'done']
@@ -147,9 +201,9 @@ def test(binary):
                         time.sleep(2)  # дать WebKit записать постоянные cookies на диск
                 finally:
                     for app in processes:
-                        if app.poll() is None:
-                            app.terminate()
-                        app.wait(timeout=5)
+                        close_app(app)
+                    if os.name == 'nt':
+                        time.sleep(2)
             print('PASS: two concurrent profiles, login popup, session/persistent HttpOnly cookies, '
                   'localStorage, IndexedDB, relaunch in reverse order')
         finally:

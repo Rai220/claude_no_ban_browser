@@ -5,6 +5,7 @@ use crate::identity::Identity;
 use crate::proxy::ProxySettings;
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -38,7 +39,11 @@ pub fn base_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MINIBROWSER_HOME") {
         return PathBuf::from(dir);
     }
-    dirs::config_dir()
+    #[cfg(windows)]
+    let root = dirs::data_local_dir();
+    #[cfg(not(windows))]
+    let root = dirs::config_dir();
+    root
         .unwrap_or_else(|| PathBuf::from("."))
         .join("minibrowser")
 }
@@ -53,11 +58,22 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    #[cfg(windows)]
+    if is_device_name(name) {
+        return Err("это имя зарезервировано в Windows".into());
+    }
     if ok {
         Ok(())
     } else {
         Err("название профиля: 1–40 символов, латиница, цифры, «-» и «_»".into())
     }
+}
+
+#[cfg(any(windows, test))]
+fn is_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(upper.as_bytes(), [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9'])
 }
 
 /// Держит блокировку профиля, пока профиль открыт в этом процессе.
@@ -70,7 +86,11 @@ fn check_private_path(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    if meta.is_symlink() || (meta.is_file() && meta.nlink() > 1) {
+    #[cfg(unix)]
+    let linked = meta.is_symlink() || (meta.is_file() && meta.nlink() > 1);
+    #[cfg(windows)]
+    let linked = crate::win::is_linked(path, &meta).map_err(|e| format!("{}: {e}", path.display()))?;
+    if linked {
         return Err(format!("путь профиля не должен быть ссылкой: {}", path.display()));
     }
     Ok(())
@@ -260,6 +280,7 @@ impl Profile {
         for path in [
             "web", "web/Cookies", "web/Cookies/Cookies.binarycookies", "web/Origins",
             "web/LocalStorage", "web/IndexedDB", "web/NetworkCache", "web/CacheStorage",
+            "web/cookies", "web/Default", "web/EBWebView", "web/EBWebView/Default",
             "session.json", "bookmarks.json", ".lock",
         ] {
             check_private_path(&dir.join(path))?;
@@ -268,6 +289,7 @@ impl Profile {
     }
 
     /// Где лежало хранилище WebKit до переноса в `web/` (бандл и голый бинарник).
+    #[cfg(target_os = "macos")]
     pub fn legacy_store_dirs(&self) -> Vec<PathBuf> {
         let Ok(id) = uuid::Uuid::parse_str(&self.store_id) else { return Vec::new() };
         let Some(home) = dirs::home_dir() else { return Vec::new() };
@@ -282,6 +304,7 @@ impl Profile {
 
     /// Переносит cookies и кэш из ~/Library/WebKit в `web/` (однократно, профиль
     /// должен быть захвачен этим процессом). Из нескольких копий берётся свежая.
+    #[cfg(target_os = "macos")]
     pub fn migrate_legacy_store(&self) -> Result<(), String> {
         let web = self.web_dir();
         if web.try_exists().map_err(|e| e.to_string())? {
@@ -397,6 +420,16 @@ mod tests {
     }
 
     #[test]
+    fn windows_device_names() {
+        for name in ["CoN", "nul", "COM2", "LPT9", "aux", "prn"] {
+            assert!(is_device_name(name));
+        }
+        for name in ["controller", "com10", "laptop", "alpha", "COM"] {
+            assert!(!is_device_name(name));
+        }
+    }
+
+    #[test]
     fn profile_name_is_exact_and_creating_a_profile_never_reuses_old_data() {
         let _home = Home::new();
         let p = Profile::create("Demo", proxy(), None).unwrap();
@@ -418,9 +451,12 @@ mod tests {
         a.check_storage().unwrap();
         b.check_storage().unwrap();
         fs::create_dir_all(a.web_dir().join("Cookies")).unwrap();
-        std::os::unix::fs::symlink(a.web_dir(), b.web_dir()).unwrap();
-        assert!(b.check_storage().is_err());
-        fs::remove_file(b.web_dir()).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(a.web_dir(), b.web_dir()).unwrap();
+            assert!(b.check_storage().is_err());
+            fs::remove_file(b.web_dir()).unwrap();
+        }
         fs::create_dir_all(b.web_dir().join("Cookies")).unwrap();
         let cookies = "Cookies/Cookies.binarycookies";
         fs::write(a.web_dir().join(cookies), []).unwrap();

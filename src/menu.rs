@@ -10,7 +10,11 @@ pub fn build(browser: bool) -> Menu {
         "minibrowser",
         true,
         &[
-            &P::about(None, None),
+            &P::about(None, Some(muda::AboutMetadata {
+                name: Some("minibrowser".into()),
+                version: Some(env!("CARGO_PKG_VERSION").into()),
+                ..Default::default()
+            })),
             &P::separator(),
             &profiles,
             &P::separator(),

@@ -30,3 +30,5 @@ bookmarks.json
 session.json
 *.json.tmp
 *.binarycookies
+
+__pycache__/

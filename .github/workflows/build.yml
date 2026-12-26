@@ -14,10 +14,95 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  versions:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Проверка версий проекта и тега
+        id: release
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
+          version=$(python3 scripts/release.py check "${args[@]}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python3 scripts/test_release.py
+
+  desktop:
+    name: ${{ matrix.platform }} x86-64
+    needs: versions
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux
+          - os: windows-2025
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      VERSION: ${{ needs.versions.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: GTK, WebKitGTK и виртуальный дисплей
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libxdo-dev dbus-x11 xvfb xauth dpkg-dev desktop-file-utils
+          desktop-file-validate assets/minibrowser.desktop
+      - name: Clippy, тесты и сборка
+        shell: bash
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release
+      - name: Пакеты и проверка Linux
+        if: runner.os == 'Linux'
+        timeout-minutes: 7
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+          NO_AT_BRIDGE: '1'
+        run: |
+          python3 scripts/release.py pack
+          deb="target/dist/minibrowser_${VERSION}_amd64.deb"
+          test "$(dpkg-deb -f "$deb" Version)" = "$VERSION"
+          sudo apt-get install -y "./$deb"
+          tar -xzf "target/dist/minibrowser-${VERSION}-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/minibrowser-${VERSION}/minibrowser"
+          cmp "$bin" /usr/bin/minibrowser
+          test "$("$bin" --version)" = "minibrowser $VERSION"
+          dbus-run-session -- xvfb-run -a python3 scripts/test_profiles.py /usr/bin/minibrowser
+          dbus-run-session -- xvfb-run -a python3 scripts/test_network.py "$bin"
+      - name: ZIP и проверка Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 7
+        run: |
+          python scripts/release.py pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive "target/dist/minibrowser-$env:VERSION-windows-x86_64.zip" "$env:RUNNER_TEMP/minibrowser"
+          $bin = "$env:RUNNER_TEMP/minibrowser/minibrowser.exe"
+          if ((Get-Item $bin).VersionInfo.ProductVersion -ne $env:VERSION) { throw "Wrong exe version" }
+          python scripts/test_profiles.py $bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test_network.py $bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: minibrowser-${{ env.VERSION }}-${{ matrix.platform }}-x86_64
+          path: target/dist/*
+          if-no-files-found: error
+
   # Обе задачи используют Intel из-за очередей на ARM64 (macos-latest).
   # В универсальную сборку по-прежнему входят arm64 и x86_64.
   check:
-    name: Тесты и clippy
+    needs: versions
+    name: macOS · Clippy и тесты
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
@@ -30,7 +115,7 @@ jobs:
 
   bundle:
     name: Сборка minibrowser.app (universal)
-    needs: check
+    needs: [versions, check]
     runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v5
@@ -53,52 +138,43 @@ jobs:
             -output target/release/minibrowser
           lipo -info target/release/minibrowser
           SKIP_BUILD=1 ./scripts/bundle.sh
-          lipo target/release/minibrowser.app/Contents/MacOS/minibrowser -verify_arch arm64
-          lipo target/release/minibrowser.app/Contents/MacOS/minibrowser -verify_arch x86_64
-          codesign --verify --all-architectures --deep --strict target/release/minibrowser.app
-
-      - name: Изоляция профилей в WebKit
-        timeout-minutes: 3
-        run: python3 scripts/test_profiles.py target/release/minibrowser.app/Contents/MacOS/minibrowser
-
-      - name: Архив
-        id: pack
+      - name: Проверка приложения и упаковка
+        timeout-minutes: 7
         run: |
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then VERSION="${GITHUB_REF_NAME#v}"; fi
-          NAME="minibrowser-${VERSION}-macos-universal"
-          # Оставляем структуру .app без локальных метаданных и файлов ._*
-          ditto -c -k --norsrc --noextattr --noacl --keepParent target/release/minibrowser.app "${NAME}.zip"
-          shasum -a 256 "${NAME}.zip" | tee "${NAME}.zip.sha256"
-          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          python3 scripts/release.py pack
+          bin=target/release/minibrowser.app/Contents/MacOS/minibrowser
+          python3 scripts/test_profiles.py "$bin"
+          python3 scripts/test_network.py "$bin"
+          python3 scripts/test_popups.py "$bin"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.pack.outputs.name }}
-          path: |
-            ${{ steps.pack.outputs.name }}.zip
-            ${{ steps.pack.outputs.name }}.zip.sha256
+          name: minibrowser-${{ needs.versions.outputs.version }}-macos-universal
+          path: target/dist/*
           if-no-files-found: error
 
   release:
     name: Публикация релиза
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: bundle
-    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [desktop, bundle]
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
+      - name: Проверка комплекта файлов
+        run: |
+          python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
+          python3 scripts/release.py verify dist
+          python3 scripts/release.py notes > notes.md
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          ls -la dist
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "minibrowser ${GITHUB_REF_NAME}" \
-            --generate-notes \
-            --notes "Скачайте ZIP для macOS 14+ (Apple Silicon и Intel). Рядом с архивом лежит контрольная сумма SHA-256. Приложение подписано ad-hoc и не проходило нотаризацию Apple. [Установка и настройка первого профиля](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/README.md#установка)."
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "minibrowser $GITHUB_REF_NAME" --notes-file notes.md

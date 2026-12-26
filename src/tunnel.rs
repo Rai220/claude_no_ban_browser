@@ -13,6 +13,8 @@
 //! интерфейсу через IP_BOUND_IF, без запасного пути через VPN.
 
 use crate::profile::base_dir;
+#[cfg(windows)]
+use crate::win::{is_ssh_process, kill_ssh};
 use crate::proxy::ProxySettings;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -22,7 +24,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const SSH: &str = "/usr/bin/ssh";
+#[cfg(unix)]
+fn ssh_command() -> Command {
+    Command::new("/usr/bin/ssh")
+}
+
+#[cfg(windows)]
+fn ssh_command() -> Command {
+    crate::win::ssh_command()
+}
 const START_TIMEOUT: Duration = Duration::from_secs(25);
 
 // ---------------------------------------------------------------- ~/.ssh/config
@@ -90,7 +100,7 @@ pub fn config_aliases() -> Vec<String> {
 
 /// `ssh -G` — эффективная конфигурация для имени (учитывает Match, Include и т.д.).
 fn ssh_g(args: &[String]) -> Option<Vec<(String, String)>> {
-    let out = Command::new(SSH).arg("-G").args(args).stderr(Stdio::null()).output().ok()?;
+    let out = ssh_command().arg("-G").args(args).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -111,6 +121,10 @@ fn expand_tilde(p: &str) -> String {
 
 /// Определяет, как подключаться: подбирает Host из ~/.ssh/config и ключ.
 pub fn resolve(p: &ProxySettings) -> Result<Resolved, String> {
+    #[cfg(windows)]
+    if !crate::win::ssh_path().is_file() {
+        return Err("установите OpenSSH Client в дополнительных компонентах Windows".into());
+    }
     let host = p.host.trim();
     let aliases = config_aliases();
     let alias = if aliases.iter().any(|a| a == host) {
@@ -245,6 +259,7 @@ fn write_state(id: &str, s: &State) {
     );
 }
 
+#[cfg(unix)]
 fn is_ssh_process(pid: i32) -> bool {
     if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
         return false;
@@ -255,6 +270,7 @@ fn is_ssh_process(pid: i32) -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with("ssh"))
 }
 
+#[cfg(unix)]
 fn kill_ssh(pid: i32) {
     if is_ssh_process(pid) {
         unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -370,7 +386,7 @@ impl Tunnel {
 
     fn spawn_ssh(&self, port: u16, log: &Path, keys: &[String]) -> Result<Child, String> {
         let p = &self.settings;
-        let mut cmd = Command::new(SSH);
+        let mut cmd = ssh_command();
         cmd.args(["-N", "-D", &format!("127.0.0.1:{port}")]);
         for o in [
             "ExitOnForwardFailure=yes",
@@ -401,6 +417,7 @@ impl Tunnel {
             .env_remove(crate::ENV_IDENTITY)
             .env_remove("TZ");
         // Отдельная группа процессов: Ctrl+C в терминале не роняет общий туннель.
+        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.spawn().map_err(|e| format!("не удалось запустить ssh: {e}"))
     }
@@ -582,8 +599,8 @@ fn sockaddr_of(addr: &SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn connect_bound(host: &str, port: u16, _iface: &str) -> Result<TcpStream, String> {
-    TcpStream::connect((host, port)).map_err(|e| e.to_string())
+fn connect_bound(_host: &str, _port: u16, _iface: &str) -> Result<TcpStream, String> {
+    Err("привязка к интерфейсу доступна только в macOS".into())
 }
 
 #[cfg(test)]
