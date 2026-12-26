@@ -248,6 +248,20 @@ fn with_tunnel_lock<T>(id: &str, f: impl FnOnce() -> T) -> Result<T, String> {
     Ok(r)
 }
 
+// Не задерживаем закрытие Desktop, если другой процесс ещё поднимает этот SSH.
+fn with_connection_lock<T>(
+    id: &str, cancelled: &dyn Fn() -> bool, f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let lock = open_rw(&tunnels_dir().join(format!("{id}.lock")))?;
+    while !cancelled() {
+        if crate::flock::try_exclusive(&lock).map_err(|e| e.to_string())? {
+            return f();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("подключение отменено".into())
+}
+
 fn read_state(id: &str) -> Option<State> {
     serde_json::from_str(&fs::read_to_string(tunnels_dir().join(format!("{id}.json"))).ok()?).ok()
 }
@@ -315,6 +329,10 @@ fn log_tail(path: &Path) -> String {
 impl Tunnel {
     /// Подключается к уже поднятому туннелю или поднимает новый.
     pub fn acquire(settings: &ProxySettings) -> Result<Tunnel, String> {
+        Self::acquire_until(settings, &|| false)
+    }
+
+    pub fn acquire_until(settings: &ProxySettings, cancelled: &dyn Fn() -> bool) -> Result<Tunnel, String> {
         let settings = settings.clone().normalized();
         settings.require()?;
         let resolved = resolve(&settings)?;
@@ -322,19 +340,19 @@ impl Tunnel {
         let mut t = Tunnel { port: 0, resolved, settings, id, users: None, child: None };
         fs::create_dir_all(tunnels_dir()).map_err(|e| e.to_string())?;
         let users = open_rw(&tunnels_dir().join(format!("{}.users", t.id)))?;
-        with_tunnel_lock(&t.id.clone(), || -> Result<(), String> {
-            t.connect_locked()?;
+        with_connection_lock(&t.id.clone(), cancelled, || {
+            t.connect_locked(cancelled)?;
             // Отмечаемся как пользователь туннеля — под той же блокировкой, чтобы
             // закрывающееся окно не погасило только что переиспользованный ssh.
             // Общая блокировка файла снимется ОС и при падении процесса.
             crate::flock::shared(&users).map_err(|e| e.to_string())
-        })??;
+        })?;
         t.users = Some(users);
         Ok(t)
     }
 
     /// Вызывается под глобальной блокировкой: переиспользовать или запустить ssh.
-    fn connect_locked(&mut self) -> Result<(), String> {
+    fn connect_locked(&mut self, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
         let prev = read_state(&self.id);
         if let Some(s) = &prev
             && is_ssh_process(s.pid)
@@ -359,13 +377,22 @@ impl Tunnel {
         } else {
             vault_files.0.iter().map(|p| p.display().to_string()).collect()
         };
+        if cancelled() {
+            return Err("подключение отменено".into());
+        }
         let child = self.spawn_ssh(port, &log, &keys)?;
         let pid = child.id() as i32;
         self.child = Some(child);
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
-            if socks_alive(port) {
-                break;
+            if cancelled() || Instant::now() > deadline {
+                // Этот SSH ещё не опубликован и не мог быть взят другим окном.
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(if cancelled() { "подключение отменено".into() }
+                           else { format!("SSH-туннель не поднялся за {} с: {}", START_TIMEOUT.as_secs(), log_tail(&log)) });
             }
             if let Some(c) = &mut self.child
                 && let Ok(Some(_)) = c.try_wait()
@@ -373,9 +400,8 @@ impl Tunnel {
                 self.child = None;
                 return Err(format!("SSH-туннель не поднялся: {}", log_tail(&log)));
             }
-            if Instant::now() > deadline {
-                kill_ssh(pid);
-                return Err(format!("SSH-туннель не поднялся за {} с: {}", START_TIMEOUT.as_secs(), log_tail(&log)));
+            if socks_alive(port) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -425,13 +451,23 @@ impl Tunnel {
     /// Проверяет туннель; если ssh упал или порт не отвечает — поднимает заново.
     /// Возвращает текущий порт (может измениться после перезапуска).
     pub fn ensure(&mut self) -> Result<u16, String> {
+        self.ensure_until(&|| false)
+    }
+
+    /// PID позволяет заметить смену SSH даже при повторном использовании порта.
+    pub fn active_pid(&mut self) -> Option<i32> {
         if let Some(c) = &mut self.child {
             let _ = c.try_wait(); // не оставлять зомби
         }
-        if socks_alive(self.port) {
-            return Ok(self.port);
+        let state = read_state(&self.id)?;
+        (state.port == self.port && is_ssh_process(state.pid) && socks_alive(state.port))
+            .then_some(state.pid)
+    }
+
+    pub fn ensure_until(&mut self, cancelled: &dyn Fn() -> bool) -> Result<u16, String> {
+        if self.active_pid().is_none() {
+            with_connection_lock(&self.id.clone(), cancelled, || self.connect_locked(cancelled))?;
         }
-        with_tunnel_lock(&self.id.clone(), || self.connect_locked())??;
         Ok(self.port)
     }
 

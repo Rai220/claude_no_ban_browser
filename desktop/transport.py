@@ -1,4 +1,4 @@
-"""Dedicated SSH transport for the paired profile. Keep a single proxy across reconnects."""
+"""A lease on minibrowser's own profile tunnel. No SSH configuration or keys here."""
 import json
 import os
 from pathlib import Path
@@ -8,27 +8,62 @@ import stat
 import subprocess as sp
 import threading
 import time
-
-from pair_config import resolve_pair
+import uuid
 
 BROWSER = Path('/Applications/minibrowser.app/Contents/MacOS/minibrowser')
 DATA = Path.home() / 'Library/Application Support/Claude US'
 
 
-def load_pair():
-    file = DATA / 'pair.json'
+def identity(pair):
+    return uuid.UUID(pair['store_id']).hex
+
+
+def browser_socket_path(pair):
+    tag = identity(pair)
+    path = DATA / ('p-' + tag) / 's'
+    if len(os.fsencode(path)) > 103:
+        path = Path('/tmp') / f'minibrowser-{os.getuid()}-{tag}' / 's'
+    return path
+
+
+def profiles():
     try:
-        for path, kind in ((DATA, stat.S_ISDIR), (file, stat.S_ISREG)):
-            st = path.lstat()
-            if not kind(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-                raise ValueError()
-        cfg = json.loads(file.read_text())
-        expected = resolve_pair(cfg['profile'], cfg['ssh_alias'], cfg['interface'])
-        if cfg != expected or not BROWSER.is_file():
+        result = sp.run([BROWSER, '--desktop-profiles'], check=True, stdout=sp.PIPE,
+                        stdin=sp.DEVNULL, stderr=sp.DEVNULL, timeout=10)
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list):
             raise ValueError()
-        return cfg
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError, sp.SubprocessError) as exc:
-        raise RuntimeError('Проверьте привязку к SSH-профилю minibrowser в install.sh.') from exc
+        for row in rows:
+            if (not isinstance(row, dict) or not re.fullmatch('[A-Za-z0-9_-]{1,40}', row['profile'])
+                    or not re.fullmatch('[A-Za-z]{2}|', row['country'])):
+                raise ValueError()
+        if (len({identity(row) for row in rows}) != len(rows)
+                or len({row['profile'] for row in rows}) != len(rows)):
+            raise ValueError()
+        return sorted(rows, key=lambda row: row['profile'].lower())
+    except (OSError, sp.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError('Обновите minibrowser с поддержкой туннелей Claude US в /Applications.') from exc
+
+
+def load_pair(name, store_id=None):
+    for pair in profiles():
+        if pair['profile'] == name and (store_id is None or store_id == pair['store_id']):
+            return pair
+    raise RuntimeError('Выбранный SSH-профиль изменён или недоступен. Откройте Claude US заново.')
+
+
+def storage(pair, data=DATA):
+    # The first version has just one home. Only its original UUID can reuse it.
+    legacy = data / 'pair.json'
+    if legacy.exists() or legacy.is_symlink():
+        meta = legacy.lstat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+            raise RuntimeError('Проверьте права на сохранённую привязку Claude US.')
+        previous = json.loads(legacy.read_text())
+        if identity(previous) == identity(pair) and previous['profile'] == pair['profile']:
+            return 'claude-us-desktop-home', data / 'keyring.key'
+    tag = identity(pair)
+    return 'claude-us-home-' + tag, data / ('keyring-' + tag + '.key')
 
 
 def terminate(proc):
@@ -42,82 +77,89 @@ def terminate(proc):
 
 
 class Tunnel:
-    def __init__(self, pair, quit_event):
+    def __init__(self, pair, quit_event, online):
         self.pair = pair
         self.quit = quit_event
-        self.ssh = None
-        self.active = None
-        self.ready = threading.Condition()
-        self.closed = False
+        self.online = online
+        self.lock = threading.Lock()
+        self.port = None
+        self.proc = None
+        self.error = None
+        self.offline_since = None
 
-    def stop(self):
-        with self.ready:
-            self.active = None
-            self.closed = True
-            self.ready.notify_all()
-        terminate(self.ssh)
+    def _listen(self, proc):
+        try:
+            for line in proc.stdout:
+                msg = json.loads(line)
+                with self.lock:
+                    if self.proc is not proc:
+                        return
+                    if msg['status'] == 'ready' and type(msg.get('port')) is int and 0 < msg['port'] <= 65535:
+                        self.port = msg['port']
+                        self.offline_since = None
+                        self.online.set()
+                    elif msg['status'] == 'blocked':
+                        self.port = None
+                        self.online.clear()
+                        self.offline_since = self.offline_since or time.monotonic()
+                    else:
+                        break
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        finally:
+            with self.lock:
+                if self.proc is proc:
+                    self.online.clear()
+                    self.port = None
+                    self.error = 'minibrowser закрыл туннель. Проверьте SSH-профиль и откройте Claude US заново.'
+
+    def check(self):
+        with self.lock:
+            if self.error:
+                raise RuntimeError(self.error)
+            if self.offline_since and time.monotonic() - self.offline_since >= 120:
+                raise RuntimeError('Туннель недоступен 120 с. Прямой выход заблокирован.')
 
     def connect(self):
-        with self.ready:
-            def available():
-                return self.closed or (self.active and self.active[0].poll() is None)
-            if not self.ready.wait_for(available, timeout=15) or self.closed:
+        with self.lock:
+            proc, port = self.proc, self.port
+            if not port or not self.online.is_set() or proc is None or proc.poll() is not None:
                 raise OSError('Tunnel unavailable')
-            ssh, port = self.active
-        sock = socket.create_connection(('127.0.0.1', port), timeout=15)
-        if ssh.poll() is not None:
-            sock.close()
-            raise OSError('Tunnel changed')
+        sock = socket.create_connection(('127.0.0.1', port), timeout=10)
+        with self.lock:
+            if (proc is not self.proc or port != self.port or proc.poll() is not None
+                    or not self.online.is_set()):
+                sock.close()
+                raise OSError('Tunnel changed')
         return sock
 
-    def command(self, port):
-        args = ['/usr/bin/ssh', '-N', '-S', 'none', '-D', f'127.0.0.1:{port}',
-                '-oBatchMode=yes', '-oExitOnForwardFailure=yes', '-oStrictHostKeyChecking=yes',
-                '-oConnectTimeout=12', '-oServerAliveInterval=10', '-oServerAliveCountMax=5',
-                '-oPermitLocalCommand=no', '-oForwardAgent=no', '-oForwardX11=no']
-        iface = self.pair['interface']
-        if iface:
-            if not re.fullmatch('[A-Za-z0-9_.-]+', iface):
-                raise ValueError('Invalid interface')
-            args += ['-oProxyJump=none', f'-oProxyCommand="{BROWSER}" --ssh-transport %h %p {iface}']
-        return args + ['--', self.pair['ssh_alias']]
+    def start(self):
+        with self.lock:
+            if self.proc is not None:
+                raise RuntimeError('Туннель уже запущен.')
+            self.error = self.offline_since = None
+            cmd = [BROWSER, '--desktop-tunnel', self.pair['profile'], self.pair['store_id']]
+            self.proc = sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL)
+            threading.Thread(target=self._listen, args=(self.proc,), daemon=True).start()
+        deadline = time.monotonic() + 75
+        while not self.quit.is_set():
+            self.check()
+            if self.online.wait(.15):
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Нет соединения через выбранный профиль. Проверьте его в minibrowser.')
 
-    def start(self, child=None):
-        limit = 120 if child else 30
-        deadline = time.monotonic() + limit
-        with self.ready:
-            self.active = None
-            self.closed = False
-
-        def running():
-            return not self.quit.is_set() and (not child or child.poll() is None)
-
-        delay = 1
-        while running() and time.monotonic() < deadline:
-            with socket.socket() as temp:
-                temp.bind(('127.0.0.1', 0))
-                port = temp.getsockname()[1]
-            self.ssh = sp.Popen(self.command(port), stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-            attempt = min(deadline, time.monotonic() + 15)
-            while running() and self.ssh.poll() is None and time.monotonic() < attempt:
-                try:
-                    with socket.create_connection(('127.0.0.1', port), timeout=.5) as probe:
-                        probe.sendall(b'\x05\x01\x00')
-                        if probe.recv(2, socket.MSG_WAITALL) != b'\x05\x00':
-                            raise OSError('SOCKS unavailable')
-                except OSError:
-                    self.quit.wait(.1)
-                    continue
-                if self.ssh.poll() is not None:
-                    break
-                with self.ready:
-                    self.active = (self.ssh, port)
-                    self.ready.notify_all()
-                return True
-            terminate(self.ssh)
-            if running():
-                self.quit.wait(max(0, min(delay, deadline - time.monotonic())))
-                delay = min(delay * 2, 10)
-        if not running():
-            return False
-        raise RuntimeError(f'SSH недоступен {limit} с. Прямой доступ заблокирован.')
+    def stop(self):
+        with self.lock:
+            proc, self.proc = self.proc, None
+            self.online.clear()
+            self.port = None
+        if proc:
+            # The browser, not the UI process, owns the shared SSH child.
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except sp.TimeoutExpired:
+                # The helper may still be in its bounded SSH/GeoIP check. Let
+                # it release the shared tunnel normally once the check returns.
+                threading.Thread(target=proc.wait, daemon=True).start()

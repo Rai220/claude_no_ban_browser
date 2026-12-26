@@ -1,12 +1,11 @@
 #!/bin/sh
-# Local installation and one-to-one profile binding. Keep user data outside the checkout.
+# Local installation, with profile selection at launch. Keep user data outside the checkout.
 set -eu
 umask 077
 cd "$(dirname "$0")"
 exec /usr/bin/python3 -IB - "$@" <<'PY'
 import ctypes
 import fcntl
-import json
 import os
 from pathlib import Path
 import plistlib
@@ -15,13 +14,13 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.getcwd())
-from pair_config import resolve_pair
+from transport import profiles
 
 work = Path.cwd() / ".work"
 candidate = work / "Claude US.app"
 target = Path.home() / "Applications" / candidate.name
 data = Path.home() / "Library/Application Support/Claude US"
-config = data / "pair.json"
+config = data / "enabled"
 
 
 def check_idle():
@@ -50,20 +49,16 @@ def swap(first, second):
         raise OSError(ctypes.get_errno(), "Не удалось атомарно заменить приложение.")
 
 
-def install(pair):
+def install():
     if config.is_symlink() or work.is_symlink() or data.is_symlink() or target.is_symlink():
         raise SystemExit("Установка по символической ссылке запрещена.")
-    if config.exists():
-        old = json.loads(config.read_text(encoding="utf-8"))
-        if not isinstance(old, dict) or any(old.get(k) != pair[k] for k in ("profile", "store_id")):
-            raise SystemExit("Claude US уже связан с другим профилем. Привязка сохранена.")
     update = candidate.exists()
     check_bundle(candidate if update else target)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".claude-us-") as tmp, \
          tempfile.TemporaryDirectory(dir=data, prefix=".pair-") as settings:
-        pending = Path(settings) / "pair.json"
-        pending.write_text(json.dumps(pair, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        pending = Path(settings) / "enabled"
+        pending.touch(mode=0o600)
         pending.chmod(0o600)
         staged = Path(tmp) / candidate.name
         replacing = target.exists()
@@ -93,9 +88,9 @@ def install(pair):
 
 
 def main():
-    if len(sys.argv) not in (2, 3):
-        raise SystemExit("Usage: ./install.sh PROFILE [ssh-config-alias]")
-    pair = resolve_pair(*sys.argv[1:], interface=os.getenv("MB_INTERFACE"))
+    if len(sys.argv) != 1:
+        raise SystemExit("Usage: ./install.sh")
+    print("SSH-профили minibrowser:", ", ".join(p["profile"] for p in profiles()) or "пока нет")
     check_idle()
     if data.is_symlink():
         raise SystemExit("Неверный каталог настроек.")
@@ -106,11 +101,11 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SystemExit("Сначала завершите Claude US.")
-        install(pair)
+        install()
 
 
 try:
     main()
-except (OSError, ValueError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
+except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, plistlib.InvalidFileException) as exc:
     sys.exit(f"Ошибка установки Claude US — {exc}")
 PY

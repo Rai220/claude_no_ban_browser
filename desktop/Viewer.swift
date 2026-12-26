@@ -15,6 +15,69 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     private var failed = false
     private let limit = 1_048_576
 
+    private struct Profile: Decodable {
+        let profile: String
+        let country: String
+        let store_id: String
+    }
+    private var profiles: [Profile] = []
+    private let picker = NSPopUpButton(frame: .zero)
+    private let choices = NSStackView()
+    private let connectButton = NSButton(title: "Подключиться", target: nil, action: nil)
+
+    private func choose(_ json: String) {
+        guard let rows = try? JSONDecoder().decode([Profile].self, from: Data(json.utf8)),
+              !rows.isEmpty, let stack = status.superview as? NSStackView else {
+            return fail("Не удалось прочитать профили minibrowser.")
+        }
+        profiles = rows
+        spinner.stopAnimation(nil)
+        spinner.isHidden = true
+        status.stringValue = "Выберите туннель minibrowser"
+        status.font = .systemFont(ofSize: 22, weight: .semibold)
+        picker.controlSize = .large
+        picker.font = .systemFont(ofSize: 15)
+        for row in rows {
+            let suffix = row.country.isEmpty ? "" : "  ·  " + row.country
+            picker.addItem(withTitle: row.profile + suffix)
+        }
+        if let previous = UserDefaults.standard.string(forKey: "LastProfile"),
+           let index = rows.firstIndex(where: { $0.store_id == previous }) {
+            picker.selectItem(at: index)
+        }
+        picker.widthAnchor.constraint(equalToConstant: 320).isActive = true
+        let hint = NSTextField(wrappingLabelWithString: "Вход откроется в этом же профиле браузера.\nУ каждого профиля свои данные Claude.")
+        hint.alignment = .center
+        hint.textColor = .secondaryLabelColor
+        hint.font = .systemFont(ofSize: 13)
+        hint.widthAnchor.constraint(equalToConstant: 410).isActive = true
+        connectButton.controlSize = .large
+        connectButton.bezelStyle = .rounded
+        connectButton.target = self
+        connectButton.action = #selector(connectSelected)
+        connectButton.keyEquivalent = "\r"
+        choices.orientation = .vertical
+        choices.alignment = .centerX
+        choices.spacing = 16
+        [picker, hint, connectButton].forEach { choices.addArrangedSubview($0) }
+        stack.addArrangedSubview(choices)
+        window.makeFirstResponder(picker)
+    }
+
+    @objc private func connectSelected() {
+        let i = picker.indexOfSelectedItem
+        guard profiles.indices.contains(i), !choices.isHidden else { return }
+        let row = profiles[i]
+        choices.isHidden = true
+        connectButton.keyEquivalent = ""
+        status.font = .systemFont(ofSize: 15, weight: .medium)
+        status.stringValue = "Подключаюсь к " + row.profile + "…"
+        spinner.isHidden = false
+        spinner.startAnimation(nil)
+        UserDefaults.standard.set(row.store_id, forKey: "LastProfile")
+        send("SELECT \(row.profile) \(row.store_id)")
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let name = "Claude US"
         let menu = NSMenu()
@@ -25,7 +88,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let edit = NSMenu(title: "Правка")
         for (title, key) in [("Отменить","z"), ("Повторить","y"), ("Вырезать","x"), ("Копировать","c"),
                              ("Вставить","v"), ("Выбрать всё","a"), ("Найти","f"), ("Обновить","r"),
-                             ("Адресная строка","l"), ("Новая вкладка","t"), ("Закрыть вкладку","w")] {
+                             ("Адресная строка","l"), ("Новая вкладка","t")] {
             edit.addItem(withTitle: title, action: #selector(shortcut(_:)), keyEquivalent: key).target = self
         }
         menu.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
@@ -35,6 +98,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         login.addItem(withTitle: "Как войти через браузер", action: #selector(loginHelp), keyEquivalent: "").target = self
         menu.addItem(withTitle: login.title, action: nil, keyEquivalent: "").submenu = login
         let view = NSMenu(title: "Окно")
+        view.addItem(withTitle: "Закрыть окно", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         view.addItem(withTitle: "Свернуть", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         view.addItem(withTitle: "Во весь экран", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
             .keyEquivalentModifierMask = [.control, .command]
@@ -114,7 +178,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         dialog.messageText = login ? "Открыть вход в minibrowser?" : "Вернуться в Claude US?"
         dialog.informativeText = login
             ? "Claude Desktop запрашивает вход на \(fields[4]). Вкладка откроется в профиле «\(fields[3])». Продолжайте, только если вы сами начали вход."
-            : "Страница входа Claude в профиле «\(fields[3])» запросил возврат в Claude Desktop. Подтвердите, если вы выбрали свой аккаунт."
+            : "Страница входа Claude в профиле «\(fields[3])» запросила возврат в Claude Desktop. Подтвердите, если вы выбрали свой аккаунт."
         dialog.addButton(withTitle: login ? "Открыть в minibrowser" : "Вернуться в Claude US")
         dialog.addButton(withTitle: "Отмена").keyEquivalent = "\u{1b}"
         if login { dialog.addButton(withTitle: "Открыть в контейнере") }
@@ -135,7 +199,13 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         }
         let output = Pipe()
         backend.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        backend.arguments = ["-IB", script.path]
+        var arguments = ["-IB", script.path]
+        let args = CommandLine.arguments
+        if let pos = args.firstIndex(of: "--profile") {
+            guard pos + 2 < args.count else { return fail("Профиль не указан.") }
+            arguments += ["--profile", args[pos + 1], args[pos + 2]]
+        }
+        backend.arguments = arguments
         backend.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         backend.standardInput = input
         backend.standardOutput = output
@@ -151,7 +221,9 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     if line == "EXIT" { NSApp.terminate(nil); break }
                     if line.hasPrefix("STATUS ") { status.stringValue = String(line.dropFirst(7)) }
                     if line.hasPrefix("ERROR ") { fail(String(line.dropFirst(6))) }
+                    if line.hasPrefix("CHOOSE ") { choose(String(line.dropFirst(7))) }
                     if line.hasPrefix("PROFILE ") {
+                        window.title = "Claude US · " + String(line.dropFirst(8))
                         profileItem.title = "Открыть Claude в minibrowser · " + String(line.dropFirst(8))
                     }
                     if line.hasPrefix("ASK ") { ask(line) }
@@ -251,22 +323,17 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
     }
 
     private func stopped() {
-        if quitting { NSApp.reply(toApplicationShouldTerminate: true) }
-        else { fail("Служба запуска неожиданно завершилась. Проверьте Podman и SSH-туннель.") }
+        if !quitting { fail("Служба запуска неожиданно завершилась. Проверьте Podman и туннель minibrowser.") }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if quitting { return .terminateLater }
+        // Closing the pipe tells the backend to finish its own container and
+        // release its lease. AppKit must never wait for a main-queue reply here.
         quitting = true
         try? input.fileHandleForWriting.close()
-        guard backend.isRunning else { return .terminateNow }
-        window.orderOut(nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
-            if self.backend.isRunning { self.backend.terminate() }
-        }
-        return .terminateLater
+        return .terminateNow
     }
 }
 

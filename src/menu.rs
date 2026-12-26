@@ -70,7 +70,7 @@ pub fn build(browser: bool) -> Menu {
     Menu::with_items(&[&app, &edit, &nav, &bookmarks, &window]).unwrap()
 }
 
-/// На Mac только в окне профиля, выбранного для Claude US.
+/// На Mac в окне каждого SSH-профиля, доступного Claude US.
 #[cfg(target_os = "macos")]
 pub fn desktop_link(menu: &Menu, linked: bool) {
     let items = menu.items();

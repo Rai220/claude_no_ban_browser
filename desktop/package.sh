@@ -17,7 +17,7 @@ if [ -f .work/ClaudeUS.icns ]; then icon=.work/ClaudeUS.icns; fi
 cp "$icon" "$r/ClaudeUS.icns"
 cp -R "$stage/viewer/core" "$stage/viewer/vendor" "$stage/viewer/COPYRIGHT" \
   web/index.html web/viewer.js "$r/viewer/"
-cp desktop.py bridge.py window_server.py companion.py transport.py pair_config.py "$stage/image-id" "$r/"
+cp desktop.py bridge.py window_server.py companion.py transport.py "$stage/image-id" "$r/"
 swiftc -warnings-as-errors -O -target arm64-apple-macosx14.0 Viewer.swift -o "$app/Contents/MacOS/ClaudeUS"
 codesign --force --sign - --options runtime --timestamp=none "$app"
 codesign --verify --deep --strict --verbose=1 "$app"

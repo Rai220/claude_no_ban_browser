@@ -9,11 +9,76 @@ import unittest
 from unittest.mock import patch
 
 import companion as c
+import desktop
+import transport
 from guest import handoff
 
 START = 'https://claude.com/cai/login/app-google-auth?fixture=local'
 RETURN = 'claude://login/google-auth?fixture=return'
 PAIR = {'profile': 'example', 'store_id': 'a' * 32}
+
+
+class ProfileSelection(unittest.TestCase):
+    first = {**PAIR, 'country': 'US'}
+    second = {'profile': 'second', 'store_id': 'b' * 32, 'country': 'AE'}
+
+    def test_no_implicit_fallback(self):
+        with patch.object(transport, 'profiles', return_value=[]):
+            self.assertRaises(RuntimeError, desktop.choose, [])
+        with patch.object(transport, 'profiles', return_value=[self.first]):
+            self.assertEqual(desktop.choose([]), self.first)
+            self.assertRaises(RuntimeError, desktop.choose, ['--profile', 'example', self.second['store_id']])
+
+    def test_dock_and_browser_choices(self):
+        options = [self.first, self.second]
+        with patch.object(transport, 'profiles', return_value=options), patch.object(desktop, 'say') as output:
+            selection = 'SELECT second ' + self.second['store_id'] + '\n'
+            with patch.object(desktop.sys, 'stdin', io.StringIO(selection)):
+                self.assertEqual(desktop.choose([]), self.second)
+            self.assertEqual(json.loads(output.call_args.args[0].split(' ', 1)[1]), options)
+            with patch.object(desktop.sys, 'stdin', io.StringIO('')):
+                self.assertIsNone(desktop.choose([]))
+            self.assertEqual(desktop.choose(['--profile', 'example', self.first['store_id']]), self.first)
+            self.assertRaises(RuntimeError, desktop.choose, ['--profile', 'second', self.first['store_id']])
+
+    def test_storage_and_socket_separation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            data = Path(temp)
+            first = transport.storage(self.first, data)
+            second = transport.storage(self.second, data)
+            self.assertNotEqual(first[0], second[0])
+            self.assertNotEqual(first[1], second[1])
+            old = data / 'pair.json'
+            old.write_text(json.dumps(PAIR))
+            old.chmod(0o600)
+            self.assertEqual(transport.storage(self.first, data), ('claude-us-desktop-home', data / 'keyring.key'))
+            self.assertEqual(transport.storage(self.second, data), second)
+            with patch.object(transport, 'DATA', data / ('x' * 110)):
+                self.assertNotEqual(c.browser_socket_path(self.first), c.browser_socket_path(self.second))
+                self.assertLessEqual(len(bytes(c.browser_socket_path(self.first))), 103)
+
+    def test_rejects_wrong_or_missing_route(self):
+        conn = transport.Tunnel(self.first, threading.Event(), threading.Event())
+        with patch.object(socket, 'create_connection') as dial:
+            self.assertRaises(OSError, conn.connect)
+            dial.assert_not_called()
+
+    def test_cold_start_uses_matched_profile(self):
+        for pair in (self.first, self.second):
+            with tempfile.TemporaryDirectory(dir='/tmp') as d, socket.socket(socket.AF_UNIX) as server:
+                online = threading.Event()
+                online.set()
+                router = c.Companion([], pair, online, threading.Event(), lambda _: None)
+                path = Path(d) / 's'
+                def spawn(args, **_):
+                    self.assertEqual(args, [transport.BROWSER, '--profile', pair['profile']])
+                    server.bind(str(path))
+                    path.chmod(0o600)
+                    server.listen(3)
+                with patch.object(c, 'browser_socket_path', return_value=path), patch.object(c.sp, 'Popen', side_effect=spawn) as popen:
+                    router.browser_socket().close()
+                    router.browser_socket().close()
+                    self.assertEqual(popen.call_count, 1)
 
 
 class TestHandoff(unittest.TestCase):
@@ -53,7 +118,7 @@ class TestHandoff(unittest.TestCase):
             right.sendall(b'{"status":"opened"}\n' + response + b'\n')
             url = c.LOGIN if manual else START
             router.open_request(url, not manual)
-            self.assertEqual(json.loads(right.recv(16384)), {'url': url})
+            self.assertEqual(json.loads(right.recv(16384)), {**PAIR, 'url': url})
             self.assertNotIn('fixture', str(events))
             self.assertEqual(ask.called, not manual and reply == RETURN)
             self.assertEqual(run.called, approve and not manual and reply == RETURN)
@@ -90,7 +155,7 @@ class TestHandoff(unittest.TestCase):
         self.assertTrue(all(x.startswith('NOTICE ') for x in events))
 
     def test_socket_permissions(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, patch.object(c, 'DATA', Path(tmp)):
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, patch.object(c, 'browser_socket_path', return_value=Path(tmp) / 'browser.sock'):
             online = threading.Event()
             online.set()
             router = c.Companion([], PAIR, online, threading.Event(), lambda _: None)

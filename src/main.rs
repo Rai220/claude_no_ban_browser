@@ -11,6 +11,8 @@
 
 mod browser;
 mod desktop;
+#[cfg(target_os = "macos")]
+mod desktop_tunnel;
 #[cfg(windows)]
 mod win;
 mod flock;
@@ -193,6 +195,10 @@ fn main() {
     };
     // Режим ProxyCommand для ssh: соединение с сервером через заданный интерфейс.
     let raw: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "macos")]
+    if desktop_tunnel::handle(&raw[1..]) {
+        return;
+    }
     if raw.get(1).map(String::as_str) == Some("--ssh-transport") && raw.len() == 5 {
         tunnel::run_transport(&raw[2], &raw[3], &raw[4]);
     }

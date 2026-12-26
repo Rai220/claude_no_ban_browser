@@ -11,7 +11,7 @@ import subprocess as sp
 import threading
 from urllib.parse import urlsplit
 
-from transport import BROWSER, DATA, load_pair, terminate
+from transport import BROWSER, browser_socket_path, load_pair, terminate
 
 LIMIT = 16384
 LOGIN = 'https://claude.ai/login'
@@ -118,13 +118,17 @@ class Companion:
                 threading.Thread(target=self.open_request, args=(url, True), daemon=True).start()
 
     def browser_socket(self):
-        path = DATA / 'browser.sock'
+        path = browser_socket_path(self.pair)
         started = False
         for _ in range(60):
             if self.quit.is_set() or not self.online.is_set():
                 break
             s = socket.socket(socket.AF_UNIX)
             try:
+                directory = path.parent.lstat()
+                if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+                        or directory.st_mode & 0o077):
+                    raise ValueError('Invalid directory')
                 info = path.lstat()
                 if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid()
                         or info.st_mode & 0o077):
@@ -151,11 +155,12 @@ class Companion:
             self.emit('NOTICE Вход уже открыт в minibrowser. Закройте вкладку, чтобы начать заново.')
             return
         try:
-            if not login_host(url) or load_pair() != self.pair:
+            if not login_host(url) or load_pair(self.pair['profile'], self.pair['store_id']) != self.pair:
                 raise ValueError()
             with self.browser_socket() as s, s.makefile('rb') as stream:
                 self.connection = s
-                payload = json.dumps({'url': url}, separators=(',', ':')).encode() + b'\n'
+                fields = {k: self.pair[k] for k in ('profile', 'store_id')}
+                payload = json.dumps({**fields, 'url': url}, separators=(',', ':')).encode() + b'\n'
                 if len(payload) > LIMIT:
                     raise ValueError()
                 s.sendall(payload)
@@ -175,7 +180,7 @@ class Companion:
                     return
                 if self.ask('return', 'claude.ai') != 'yes' or self.quit.is_set():
                     return
-                if not self.online.is_set() or load_pair() != self.pair:
+                if not self.online.is_set() or load_pair(self.pair['profile'], self.pair['store_id']) != self.pair:
                     raise ValueError()
                 sp.run(self.cmd + ['python3', '-I', '/opt/handoff.py', 'return'],
                        input=link.encode('ascii') + b'\n', stdout=sp.DEVNULL,

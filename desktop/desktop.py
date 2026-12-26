@@ -19,9 +19,7 @@ HOME = Path.home()
 DATA = HOME / 'Library/Application Support/Claude US'
 PODMAN = '/opt/homebrew/bin/podman'
 VM = 'podman-machine-default'
-TEST = sys.argv[1:] == ['--network-test']
-VOLUME = 'claude-us-desktop-home'
-NAME = 'claude-us-check' if TEST else 'claude-us-desktop'
+TEST = sys.argv[1:2] == ['--network-test']
 os.umask(0o077)
 os.environ['PATH'] = '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
 for key in list(os.environ):
@@ -35,7 +33,8 @@ from companion import Companion
 
 
 def say(text):
-    print(text, flush=True)
+    with contextlib.suppress(BrokenPipeError):
+        print(text, flush=True)
 
 
 def output(cmd, timeout=20, check=True):
@@ -64,11 +63,10 @@ def machine():
     return [PODMAN, '--url', 'unix://' + str(sock)]
 
 
-def keyring_key():
+def keyring_key(file):
     # A generated unlock key for this Linux profile only. Pass via a pipe once.
     if TEST:
         return secrets.token_hex(32).encode()
-    file = DATA / 'keyring.key'
     if not file.exists():
         with file.open('xb') as f:
             f.write(secrets.token_hex(32).encode())
@@ -81,7 +79,10 @@ def keyring_key():
 
 
 class Desktop:
-    def __init__(self):
+    def __init__(self, pair):
+        self.pair = pair
+        self.name = ('claude-us-check-' if TEST else 'claude-us-desktop-') + transport.identity(pair)
+        self.volume, self.keyfile = transport.storage(pair)
         self.tunnel = self.companion = None
         self.online = threading.Event()
         self.quit = threading.Event()
@@ -95,7 +96,7 @@ class Desktop:
             self.claude_connected.set()
 
     def run(self, *args, **kw):
-        return output(self.vm + ['exec', NAME] + list(args), **kw)
+        return output(self.vm + ['exec', self.name] + list(args), **kw)
 
     def curl(self, url, seconds=16):
         return self.run('curl', '-q', '--fail', '--silent', '--max-time', str(seconds),
@@ -103,8 +104,7 @@ class Desktop:
                         timeout=seconds + 5)
 
     def start(self):
-        self.pair = transport.load_pair()
-        self.tunnel = transport.Tunnel(self.pair, self.quit)
+        self.tunnel = transport.Tunnel(self.pair, self.quit, self.online)
         say('PROFILE ' + self.pair['profile'])
         say('STATUS Проверяю Podman и образ Claude Desktop…')
         self.vm = machine()
@@ -114,20 +114,22 @@ class Desktop:
         output(self.vm + ['image', 'exists', image])
         if self.quit.is_set():
             return
-        say('STATUS Подключаюсь к SSH-серверу профиля…')
+        say('STATUS Подключаюсь к туннелю minibrowser…')
         self.tunnel.start()
+        if TEST:
+            say(f'minibrowser SOCKS on loopback port {self.tunnel.port}')
         if self.quit.is_set():
             return
         say('STATUS Проверяю изоляцию сети…')
-        cmd = self.vm + ['run', '--rm', '-i', '--pull=never', '--name=' + NAME,
+        cmd = self.vm + ['run', '--rm', '-i', '--pull=never', '--name=' + self.name,
              '--label=local.claudeus.session=' + self.tag, '--log-driver=none',
-             '--network=none', '--hostname=' + NAME, '--http-proxy=false', '--read-only', '--init',
+             '--network=none', '--hostname=' + self.name, '--http-proxy=false', '--read-only', '--init',
              '--cap-drop=all', '--cap-add=SYS_CHROOT', '--security-opt=no-new-privileges',
              '--shm-size=512m', '--pids-limit=1024', '--stop-timeout=3']
         if TEST:
             cmd += ['--tmpfs=/home/claude:rw,mode=1777']
         else:
-            cmd += ['--volume=' + VOLUME + ':/home/claude:U']
+            cmd += ['--volume=' + self.volume + ':/home/claude:U']
         self.container = sp.Popen(cmd + [image], stdin=sp.PIPE, stdout=sp.PIPE,
                                   stderr=sp.DEVNULL, bufsize=0)
         self.link = threading.Thread(target=bridge.serve, args=(self.container, self.tunnel, self.connect), daemon=True)
@@ -136,7 +138,7 @@ class Desktop:
             if self.container.poll() is not None:
                 raise RuntimeError('Не удалось запустить изолированный контейнер. Проверьте, не открыт ли уже Claude US.')
             try:
-                meta = json.loads(output(self.vm + ['container', 'inspect', NAME]))[0]
+                meta = json.loads(output(self.vm + ['container', 'inspect', self.name]))[0]
                 if meta['Config']['Labels'].get('local.claudeus.session') != self.tag:
                     raise RuntimeError('Имя контейнера уже занято. Другой экземпляр не изменён.')
                 if meta['State']['Running']:
@@ -148,23 +150,22 @@ class Desktop:
             raise RuntimeError('Контейнер Claude US не запустился.')
         mounts = [(m['Type'], m.get('Name'), m['Destination']) for m in meta['Mounts'] if m['Type'] != 'tmpfs']
         if (meta['HostConfig']['NetworkMode'] != 'none' or meta['HostConfig']['Privileged']
-                or mounts != ([] if TEST else [('volume', VOLUME, '/home/claude')])):
+                or mounts != ([] if TEST else [('volume', self.volume, '/home/claude')])):
             raise RuntimeError('Изоляция контейнера не подтверждена. Запуск остановлен.')
         check = self.run('python3', '-I', '/opt/check.py')
         if TEST:
             say(check)
         say('STATUS Проверяю HTTPS через туннель…')
         self.curl('https://example.com/')
-        self.online.set()
         if self.quit.is_set():
             return
-        self.companion = Companion(self.vm + ['exec', '-i', NAME], self.pair, self.online, self.quit, say)
+        self.companion = Companion(self.vm + ['exec', '-i', self.name], self.pair, self.online, self.quit, say)
         self.companion.start()
         say('STATUS Запускаю Claude Desktop…')
         log = '/home/claude/.config/Claude/logs/main.log'
         offset = self.run('sh', '-c', 'stat -c %s ' + log + ' 2>/dev/null || echo 0')
-        key = keyring_key()
-        self.app = sp.Popen(self.vm + ['exec', '-i', NAME, '/bin/sh', '/opt/desktop.sh'],
+        key = keyring_key(self.keyfile)
+        self.app = sp.Popen(self.vm + ['exec', '-i', self.name, '/bin/sh', '/opt/desktop.sh'],
                             stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         with self.app.stdin:
             self.app.stdin.write(key)
@@ -183,7 +184,7 @@ class Desktop:
         if TEST:
             self.test()
             return
-        self.viewer = Viewer(self.vm + ['exec', '-i', NAME], HERE / 'viewer', self.online)
+        self.viewer = Viewer(self.vm + ['exec', '-i', self.name], HERE / 'viewer', self.online)
         say('URL ' + self.viewer.start())
         self.monitor()
 
@@ -198,11 +199,7 @@ class Desktop:
                 return
             if not self.viewer.shown.is_set() and time.monotonic() - started > 35:
                 raise RuntimeError('Не удалось подключить локальное окно Claude.')
-            if self.tunnel.ssh.poll() is not None:
-                self.online.clear()
-                if not self.tunnel.start(self.app):
-                    return
-                self.online.set()
+            self.tunnel.check()
 
     def test(self):
         if not self.claude_connected.wait(25):
@@ -220,11 +217,11 @@ class Desktop:
         else:
             raise RuntimeError('При отключённом SSH запрос прошёл.')
         self.run('python3', '-I', '/opt/check.py')
-        say('PASS SSH stopped, proxy request failed, direct routes still unavailable')
-        self.tunnel.start(self.app)
+        say('PASS Desktop detached, request failed, direct routes still unavailable')
+        self.tunnel.start()
         if self.app.poll() is not None or self.curl('https://api.ipify.org/') != ip:
             raise RuntimeError('Не удалось подтвердить восстановление.')
-        say('PASS SSH restored, same Claude process and IP')
+        say('PASS minibrowser tunnel reacquired, same Claude process and IP')
 
     def close(self):
         self.quit.set()
@@ -240,9 +237,9 @@ class Desktop:
             self.tunnel.stop()
         if self.container:
             with contextlib.suppress(Exception):
-                tag = output(self.vm + ['inspect', '--format', '{{index .Config.Labels "local.claudeus.session"}}', NAME], timeout=4)
+                tag = output(self.vm + ['inspect', '--format', '{{index .Config.Labels "local.claudeus.session"}}', self.name], timeout=4)
                 if tag == self.tag:
-                    output(self.vm + ['stop', '-t', '2', NAME], timeout=6)
+                    output(self.vm + ['stop', '-t', '2', self.name], timeout=6)
             with contextlib.suppress(Exception):
                 self.container.wait(2)
             for p in (self.app, self.container):
@@ -250,15 +247,47 @@ class Desktop:
                     transport.terminate(p)
 
 
+def choose(args):
+    if TEST and len(args) == 2:
+        return transport.load_pair(args[1])
+    if len(args) == 3 and args[0] == '--profile':
+        return transport.load_pair(args[1], args[2])
+    if args not in ([], ['--network-test']):
+        raise RuntimeError('Неверные параметры запуска.')
+    profiles = transport.profiles()
+    if not profiles:
+        raise RuntimeError('В minibrowser нет доступных SSH-профилей. Создайте профиль и проверьте подключение.')
+    if len(profiles) == 1:
+        return profiles[0]
+    if TEST:
+        raise RuntimeError('Укажите профиль для проверки: ./check.sh ' + ' | '.join(p['profile'] for p in profiles))
+    say('CHOOSE ' + json.dumps(profiles, separators=(',', ':')))
+    selected = sys.stdin.readline(128).strip().split()
+    if not selected:
+        return None
+    if len(selected) != 3 or selected[0] != 'SELECT':
+        raise RuntimeError('Некорректный выбор туннеля.')
+    pair = transport.load_pair(*selected[1:])
+    if pair not in profiles:
+        raise RuntimeError('Список профилей изменился. Откройте Claude US заново.')
+    return pair
+
+
 def main():
     DATA.mkdir(mode=0o700, exist_ok=True)
-    lock = (DATA / (NAME + '.lock')).open('a')
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        say('ERROR Claude US уже запущен.')
+        pair = choose(sys.argv[1:])
+        if pair is None:
+            return 0
+        d = Desktop(pair)
+        lock = (DATA / (d.name + '.lock')).open('a+')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Окно этого профиля уже открыто или завершает работу.') from None
+    except (RuntimeError, ValueError, OSError) as exc:
+        say('ERROR ' + (str(exc) if isinstance(exc, RuntimeError) else 'Проверьте установки Claude US и minibrowser.'))
         return 1
-    d = Desktop()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lambda *_: d.quit.set())
     if not TEST:
@@ -267,9 +296,6 @@ def main():
                 if d.companion:
                     d.companion.action(line.strip())
             d.quit.set()
-            if not d.online.is_set() and d.app and d.app.poll() is None:
-                with contextlib.suppress(OSError):
-                    d.app.terminate()
         threading.Thread(target=lifetime, daemon=True).start()
     try:
         d.start()
@@ -277,7 +303,7 @@ def main():
         if not d.quit.is_set():
             if TEST:
                 raise
-            message = str(exc) if isinstance(exc, RuntimeError) else 'Проверка запуска не прошла. Проверьте Podman и настройки SSH.'
+            message = str(exc) if isinstance(exc, RuntimeError) else 'Проверка запуска не прошла. Проверьте Podman и туннель minibrowser.'
             say('ERROR ' + message)
             return 1
     finally:

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -19,14 +19,10 @@ const REJECTED: &[u8] = b"{\"status\":\"rejected\"}\n";
 const OPENED: &[u8] = b"{\"status\":\"opened\"}\n";
 
 #[derive(Deserialize)]
-struct Pair {
-    profile: String,
-    store_id: String,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Open {
+    profile: String,
+    store_id: String,
     url: String,
 }
 
@@ -42,33 +38,46 @@ fn uid() -> libc::uid_t {
     unsafe { libc::geteuid() }
 }
 
-fn selected(dir: &Path, profile: &Profile) -> bool {
-    if !profile.proxy.is_ssh() || !dir.is_absolute() {
-        return false;
-    }
-    let private = |m: &fs::Metadata| m.uid() == uid() && m.mode() & 0o077 == 0;
-    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && private(&m)) {
-        return false;
-    }
-    let Ok(file) = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join("pair.json"))
-    else {
-        return false;
-    };
-    if !file
-        .metadata()
-        .is_ok_and(|m| m.is_file() && private(&m) && m.nlink() == 1 && m.len() <= 4096)
-    {
-        return false;
-    }
-    serde_json::from_reader::<_, Pair>(file.take(4097))
-        .is_ok_and(|p| p.profile == profile.name && p.store_id == profile.store_id)
+fn private_dir(dir: &Path) -> bool {
+    dir.is_absolute()
+        && fs::symlink_metadata(dir)
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid() && m.mode() & 0o777 == 0o700)
+}
+
+fn private_file(m: &fs::Metadata) -> bool {
+    m.is_file() && m.uid() == uid() && m.nlink() == 1 && m.mode() & 0o777 == 0o600
+}
+
+fn enabled(dir: &Path) -> bool {
+    private_dir(dir) && fs::symlink_metadata(dir.join("enabled")).is_ok_and(|m| private_file(&m))
+}
+
+fn current(profile: &Profile) -> bool {
+    profile.proxy.is_ssh()
+        && Profile::load(&profile.name).is_ok_and(|saved| {
+            saved.store_id == profile.store_id
+                && saved.proxy == profile.proxy
+                && saved.identity == profile.identity
+                && saved.user_agent == profile.user_agent
+        })
 }
 
 fn paired(profile: &Profile) -> bool {
-    directory().is_some_and(|dir| selected(&dir, profile))
+    directory().is_some_and(|dir| enabled(&dir))
+        && current(profile)
+        && profile.check_storage().is_ok()
+}
+
+// В sockaddr_un на macOS помещается до 103 байт пути и завершающий ноль.
+// Оба варианта содержат полный UUID. Короткий путь нужен для длинного HOME.
+fn socket_directory(dir: &Path, profile: &Profile) -> Option<PathBuf> {
+    let key = uuid::Uuid::from_bytes(profile.store_identifier().ok()?).simple();
+    let folder = dir.join(format!("p-{key}"));
+    if folder.join("s").as_os_str().len() <= 103 {
+        Some(folder)
+    } else {
+        Some(PathBuf::from(format!("/tmp/minibrowser-{}-{key}", uid())))
+    }
 }
 
 pub(super) fn launch(profile: &Profile) -> bool {
@@ -81,7 +90,12 @@ pub(super) fn launch(profile: &Profile) -> bool {
     let path = home.join("Applications/Claude US.app");
     path.join("Contents/MacOS/ClaudeUS").is_file()
         && std::process::Command::new("/usr/bin/open")
+            .arg("-n")
             .arg(path)
+            .arg("--args")
+            .arg("--profile")
+            .arg(&profile.name)
+            .arg(&profile.store_id)
             .status()
             .is_ok_and(|s| s.success())
 }
@@ -145,7 +159,7 @@ fn connected(stream: &UnixStream) -> bool {
     n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
 }
 
-fn read_request(stream: &UnixStream) -> Option<String> {
+fn read_request(stream: &UnixStream, profile: &Profile) -> Option<String> {
     if !same_user(stream) {
         return None;
     }
@@ -159,7 +173,10 @@ fn read_request(stream: &UnixStream) -> Option<String> {
         return None;
     }
     let request: Open = serde_json::from_slice(&line).ok()?;
-    allowed(&request.url).then_some(request.url)
+    (request.profile == profile.name
+        && request.store_id == profile.store_id
+        && allowed(&request.url))
+    .then_some(request.url)
 }
 
 struct Listener {
@@ -170,7 +187,15 @@ struct Listener {
 
 impl Listener {
     fn bind(dir: &Path) -> io::Result<Self> {
-        // Два профиля могут заметить смену пары в разном порядке.
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+        if !private_dir(dir) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // Старый процесс профиля может завершаться одновременно с открытием нового.
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -178,10 +203,10 @@ impl Listener {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(dir.join("browser.lock"))?;
-        if !lock.metadata()?.is_file() || !crate::flock::try_exclusive(&lock)? {
+        if !private_file(&lock.metadata()?) || !crate::flock::try_exclusive(&lock)? {
             return Err(io::ErrorKind::AddrInUse.into());
         }
-        let path = dir.join("browser.sock");
+        let path = dir.join("s");
         if let Ok(m) = fs::symlink_metadata(&path) {
             if !m.file_type().is_socket() || m.uid() != uid() {
                 return Err(io::ErrorKind::AlreadyExists.into());
@@ -219,6 +244,9 @@ pub(super) fn watch(profile: &Profile, events: EventLoopProxy<UserEvent>) {
     let Some(dir) = directory() else {
         return;
     };
+    let Some(folder) = socket_directory(&dir, profile) else {
+        return;
+    };
     let p = profile.clone();
     std::thread::spawn(move || {
         let mut listener = None;
@@ -226,14 +254,15 @@ pub(super) fn watch(profile: &Profile, events: EventLoopProxy<UserEvent>) {
         let mut until = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let paired = selected(&dir, &p);
+            let ready =
+                enabled(&dir) && current(&p) && (listener.is_none() || private_dir(&folder));
             if let Some(peer) = active.upgrade()
-                && (!paired || Instant::now() >= until || !connected(&peer))
+                && (!ready || Instant::now() >= until || !connected(&peer))
             {
                 let _ = peer.shutdown(std::net::Shutdown::Both);
                 active = Weak::new();
             }
-            if !paired {
+            if !ready {
                 if listener.take().is_some()
                     && events.send_event(UserEvent::DesktopLink(false)).is_err()
                 {
@@ -242,7 +271,7 @@ pub(super) fn watch(profile: &Profile, events: EventLoopProxy<UserEvent>) {
                 continue;
             }
             if listener.is_none() {
-                let Ok(bound) = Listener::bind(&dir) else {
+                let Ok(bound) = Listener::bind(&folder) else {
                     continue;
                 };
                 listener = Some(bound);
@@ -256,14 +285,14 @@ pub(super) fn watch(profile: &Profile, events: EventLoopProxy<UserEvent>) {
             let Ok((mut stream, _)) = server.socket.accept() else {
                 continue;
             };
-            let url = read_request(&stream);
+            let url = read_request(&stream, &p);
             if stream
                 .set_write_timeout(Some(Duration::from_millis(200)))
                 .is_err()
             {
                 continue;
             }
-            let Some(url) = url.filter(|_| active.upgrade().is_none() && selected(&dir, &p)) else {
+            let Some(url) = url.filter(|_| active.upgrade().is_none() && paired(&p)) else {
                 let _ = stream.write_all(REJECTED);
                 continue;
             };
@@ -378,7 +407,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, symlink};
+    use std::os::unix::fs::symlink;
 
     struct Temp(PathBuf);
     impl Temp {
@@ -464,40 +493,105 @@ mod tests {
     }
 
     #[test]
-    fn private_pair_selects_exactly_one_ssh_profile() {
+    fn private_marker_and_socket_directory() {
         let tmp = Temp::new();
-        let path = tmp.0.join("pair.json");
-        let mut p = Profile {
-            name: "Demo".to_string(),
-            proxy: crate::proxy::ProxySettings::parse("ssh://fixture.invalid:22").unwrap(),
-            identity: None,
-            user_agent: None,
-            store_id: uuid::Uuid::new_v4().simple().to_string(),
-        };
-        let json = serde_json::json!({"profile":p.name, "store_id":p.store_id, "ssh_alias":"test"});
-        fs::write(&path, json.to_string()).unwrap();
+        let path = tmp.0.join("enabled");
+        assert!(!enabled(&tmp.0));
+        fs::write(&path, b"").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(selected(&tmp.0, &p));
-        p.name = "demo".into();
-        assert!(!selected(&tmp.0, &p));
-        p.name = "Demo".into();
-        let old = std::mem::take(&mut p.store_id);
-        assert!(!selected(&tmp.0, &p));
-        p.store_id = old;
+        assert!(enabled(&tmp.0));
         fs::set_permissions(&tmp.0, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!selected(&tmp.0, &p));
+        assert!(!enabled(&tmp.0));
         fs::set_permissions(&tmp.0, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!selected(&tmp.0, &p));
+        assert!(!enabled(&tmp.0));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let other = tmp.0.join("other");
         fs::rename(&path, &other).unwrap();
         symlink(&other, &path).unwrap();
-        assert!(!selected(&tmp.0, &p));
+        assert!(!enabled(&tmp.0));
         fs::remove_file(&path).unwrap();
-        fs::rename(other, path).unwrap();
-        p.proxy = crate::proxy::ProxySettings::local_socks(9000);
-        assert!(!selected(&tmp.0, &p));
+        fs::hard_link(&other, &path).unwrap();
+        assert!(!enabled(&tmp.0));
+
+        let folder = tmp.0.join("socket");
+        let real = tmp.0.join("real");
+        fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+        symlink(&real, &folder).unwrap();
+        assert!(Listener::bind(&folder).is_err());
+        assert!(!real.join("s").exists());
+    }
+
+    fn profile(name: &str) -> Profile {
+        Profile {
+            name: name.to_owned(),
+            proxy: crate::proxy::ProxySettings::parse("ssh://fixture.invalid:22").unwrap(),
+            identity: None,
+            user_agent: None,
+            store_id: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
+
+    fn open_json(profile: &Profile) -> Vec<u8> {
+        let mut request = serde_json::to_vec(&serde_json::json!({
+            "profile":profile.name,"store_id":profile.store_id,"url":"https://claude.ai/login"
+        }))
+        .unwrap();
+        request.push(b'\n');
+        request
+    }
+
+    #[test]
+    fn distinct_endpoints_and_exact_pair_required() {
+        let tmp = Temp::new();
+        let first = profile("Demo");
+        let second = profile("Other");
+        let one = socket_directory(&tmp.0, &first).unwrap();
+        let two = socket_directory(&tmp.0, &second).unwrap();
+        let a = Listener::bind(&one).unwrap();
+        let b = Listener::bind(&two).unwrap();
+        assert_ne!(a.path, b.path);
+        assert!(private_dir(&one));
+        assert!(private_dir(&two));
+        let mut renamed = first.clone();
+        renamed.name = "demo".into();
+        let replaced = profile("Demo");
+        for (listener, owner, request, ok) in [
+            (&a, &first, &second, false),
+            (&b, &second, &first, false),
+            (&a, &first, &renamed, false),
+            (&a, &first, &replaced, false),
+            (&a, &first, &first, true),
+            (&b, &second, &second, true),
+        ] {
+            let mut client = UnixStream::connect(&listener.path).unwrap();
+            let (peer, _) = listener.socket.accept().unwrap();
+            client.write_all(&open_json(request)).unwrap();
+            assert_eq!(read_request(&peer, owner).is_some(), ok);
+        }
+    }
+
+    #[test]
+    fn darwin_socket_path_limits_count_bytes() {
+        let mut p = profile("Demo");
+        let id = p.store_id.clone();
+        p.store_id = uuid::Uuid::parse_str(&id)
+            .unwrap()
+            .hyphenated()
+            .to_string()
+            .to_uppercase();
+        let normal = PathBuf::from(format!("/{}", "a".repeat(65)));
+        assert_eq!(
+            socket_directory(&normal, &p).unwrap(),
+            normal.join(format!("p-{id}"))
+        );
+        let long = PathBuf::from(format!("/{}", "я".repeat(33)));
+        assert_eq!(
+            socket_directory(&long, &p).unwrap(),
+            PathBuf::from(format!("/tmp/minibrowser-{}-{id}", uid()))
+        );
+        p.store_id = "../bad".into();
+        assert!(socket_directory(&normal, &p).is_none());
     }
 
     #[test]
@@ -506,12 +600,13 @@ mod tests {
         let server = Listener::bind(&tmp.0).unwrap();
         assert!(Listener::bind(&tmp.0).is_err());
         assert_eq!(fs::metadata(&server.path).unwrap().mode() & 0o777, 0o600);
-        let valid = b"{\"url\":\"https://claude.ai/login\"}\n";
+        let profile = profile("Demo");
+        let valid = open_json(&profile);
         let mut client = UnixStream::connect(&server.path).unwrap();
         let (peer, _) = server.socket.accept().unwrap();
-        client.write_all(valid).unwrap();
+        client.write_all(&valid).unwrap();
         assert_eq!(
-            read_request(&peer).as_deref(),
+            read_request(&peer, &profile).as_deref(),
             Some("https://claude.ai/login")
         );
         peer.set_nonblocking(true).unwrap();
@@ -519,7 +614,7 @@ mod tests {
         drop(client);
         assert!(crate::flock::eventually(|| !connected(&peer)));
         for data in [
-            [valid.as_slice(), valid].concat(),
+            [valid.as_slice(), valid.as_slice()].concat(),
             b"{\"url\":\"https://claude.ai/login\",\"extra\":true}\n".to_vec(),
             b"{\"url\":\"https://other.example/\"}\n".to_vec(),
             vec![b' '; LIMIT],
@@ -532,7 +627,7 @@ mod tests {
                     .unwrap();
                 client.write_all(&data).unwrap();
             });
-            assert!(read_request(&peer).is_none());
+            assert!(read_request(&peer, &profile).is_none());
             writer.join().unwrap();
         }
     }
