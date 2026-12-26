@@ -20,9 +20,30 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let profile: String
         let country: String
         let store_id: String
+        let timezone: String
+        let access: String
     }
     private var profiles: [Profile] = []
     private let picker = NSPopUpButton(frame: .zero)
+    private let filePicker = NSPopUpButton(frame: .zero)
+    private let modes = ["off", "ro", "rw"]
+    private let info = NSTextField(wrappingLabelWithString: "")
+
+    @objc private func changeProfile() {
+        guard profiles.indices.contains(picker.indexOfSelectedItem) else { return }
+        let row = profiles[picker.indexOfSelectedItem]
+        filePicker.selectItem(at: modes.firstIndex(of: row.access) ?? 0)
+        showMode()
+    }
+
+    @objc private func showMode() {
+        switch filePicker.indexOfSelectedItem {
+        case 2: info.stringValue = "Клиент сможет читать, изменять и удалять файлы в домашней папке Mac. Режим сохраняется для профиля."
+        case 1: info.stringValue = "Вложения доступны через раздел Mac. Изменять файлы в домашней папке нельзя."
+        default: info.stringValue = "В окне вложений доступны только файлы контейнера. Данные Claude у каждого профиля свои."
+        }
+    }
+
     private let choices = NSStackView()
     private let connectButton = NSButton(title: "Подключиться", target: nil, action: nil)
 
@@ -40,14 +61,27 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         picker.font = .systemFont(ofSize: 15)
         for row in rows {
             let suffix = row.country.isEmpty ? "" : "  ·  " + row.country
-            picker.addItem(withTitle: row.profile + suffix)
+            picker.addItem(withTitle: row.profile + suffix + "  ·  " + row.timezone)
         }
         if let previous = UserDefaults.standard.string(forKey: "LastProfile"),
            let index = rows.firstIndex(where: { $0.store_id == previous }) {
             picker.selectItem(at: index)
         }
-        picker.widthAnchor.constraint(equalToConstant: 320).isActive = true
-        let hint = NSTextField(wrappingLabelWithString: "Вход откроется в этом же профиле браузера.\nУ каждого профиля свои данные Claude.")
+        picker.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        picker.target = self
+        picker.action = #selector(changeProfile)
+        filePicker.controlSize = .large
+        filePicker.font = .systemFont(ofSize: 15)
+        filePicker.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        filePicker.addItems(withTitles: ["Файлы Mac · не подключать", "Файлы Mac · только чтение", "Файлы Mac · чтение и запись"])
+        filePicker.target = self
+        filePicker.action = #selector(showMode)
+        info.alignment = .center
+        info.textColor = .secondaryLabelColor
+        info.font = .systemFont(ofSize: 13)
+        info.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        changeProfile()
+        let hint = NSTextField(wrappingLabelWithString: "Вход откроется в этом же профиле minibrowser.")
         hint.alignment = .center
         hint.textColor = .secondaryLabelColor
         hint.font = .systemFont(ofSize: 13)
@@ -60,7 +94,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         choices.orientation = .vertical
         choices.alignment = .centerX
         choices.spacing = 16
-        [picker, hint, connectButton].forEach { choices.addArrangedSubview($0) }
+        [picker, hint, filePicker, info, connectButton].forEach { choices.addArrangedSubview($0) }
         stack.addArrangedSubview(choices)
         window.makeFirstResponder(picker)
     }
@@ -76,7 +110,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         spinner.isHidden = false
         spinner.startAnimation(nil)
         UserDefaults.standard.set(row.store_id, forKey: "LastProfile")
-        send("SELECT \(row.profile) \(row.store_id)")
+        send("SELECT \(row.profile) \(row.store_id) \(modes[filePicker.indexOfSelectedItem])")
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -224,7 +258,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     if line.hasPrefix("STATUS ") { status.stringValue = String(line.dropFirst(7)) }
                     if line.hasPrefix("ERROR ") { fail(String(line.dropFirst(6))) }
                     if line.hasPrefix("CHOOSE ") { choose(String(line.dropFirst(7))) }
-                    if line.hasPrefix("TOOLS ") || line.hasPrefix("SNAPSHOT ") || line.hasPrefix("CONFIRM ") || line.hasPrefix("PROFILE ") {
+                    if line.hasPrefix("MAC-HOME ") || line.hasPrefix("TOOLS ") || line.hasPrefix("SNAPSHOT ") || line.hasPrefix("CONFIRM ") || line.hasPrefix("PROFILE ") {
                         access?.handle(line)
                     }
                     if line.hasPrefix("PROFILE ") {

@@ -33,7 +33,7 @@ cp Containerfile.base "$stage/base/Containerfile"
 cp Containerfile.package "$stage/package/Containerfile"
 cp guest/managed-settings.json guest/chromium.json "$stage/package/"
 cp Containerfile guest/check.py guest/desktop.sh guest/browser guest/openbox.xml \
-  guest/tools_server.py guest/paired-browser.desktop guest/handoff.py bridge.py "$stage/session/"
+  guest/mac_places.py guest/tools_server.py guest/paired-browser.desktop guest/handoff.py bridge.py "$stage/session/"
 # Files imported by COPY are owned by root. UID 1000 must be able to read them.
 chmod 644 "$stage/package/managed-settings.json" "$stage/package/chromium.json" "$stage/session/"*
 chmod 755 "$stage/session/browser"

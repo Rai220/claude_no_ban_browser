@@ -35,7 +35,8 @@ def profiles():
             raise ValueError()
         for row in rows:
             if (not isinstance(row, dict) or not re.fullmatch('[A-Za-z0-9_-]{1,40}', row['profile'])
-                    or not re.fullmatch('[A-Za-z]{2}|', row['country'])):
+                    or not re.fullmatch('[A-Za-z]{2}|', row['country'])
+                    or not isinstance(row['timezone'], str)):
                 raise ValueError()
         if (len({identity(row) for row in rows}) != len(rows)
                 or len({row['profile'] for row in rows}) != len(rows)):

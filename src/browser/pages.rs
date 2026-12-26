@@ -19,7 +19,7 @@ pub(super) struct Pages {
     events: EventLoopProxy<UserEvent>,
     allowed: Cell<bool>,
     user_agent: Option<String>,
-    identity_script: Option<String>,
+    identity_script: String,
     #[cfg(target_os = "macos")]
     store:
         std::cell::OnceCell<Result<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>, String>>,
@@ -42,6 +42,11 @@ impl Pages {
             }
             std::cell::RefCell::new(wry::WebContext::new(Some(dir)))
         };
+        #[cfg(target_os = "macos")]
+        let desktop = profile.proxy.is_ssh()
+            && super::pair::directory().is_some_and(|p| super::pair::enabled(&p));
+        #[cfg(not(target_os = "macos"))]
+        let desktop = false;
         Ok(Rc::new(Self {
             window,
             layout,
@@ -56,7 +61,7 @@ impl Pages {
             events,
             allowed: Cell::new(false),
             user_agent: profile.user_agent.clone(),
-            identity_script: profile.identity.as_ref().map(identity::spoof_script),
+            identity_script: identity::page_script(profile.identity.as_ref(), desktop),
             #[cfg(target_os = "macos")]
             store: Default::default(),
             pending: Default::default(),
@@ -143,10 +148,9 @@ impl Pages {
         if let Some(ua) = &self.user_agent {
             builder = builder.with_user_agent(ua);
         }
-        if let Some(script) = &self.identity_script {
-            builder = builder.with_initialization_script_for_main_only(script, false);
-        }
-        builder.with_initialization_script(include_str!("../inject.js"))
+        builder
+            .with_initialization_script_for_main_only(&self.identity_script, false)
+            .with_initialization_script(include_str!("../inject.js"))
     }
 
     pub fn build(

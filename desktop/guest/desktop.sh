@@ -3,6 +3,11 @@ set -eu
 umask 077
 mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.config" "$HOME/Downloads" "$HOME/Documents"
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    GSETTINGS_SCHEMA_DIR=$(/usr/bin/python3 -I /opt/mac_places.py)
+    if [ -n "${MAC_HOME:-}" ]; then
+        export GSETTINGS_SCHEMA_DIR
+        cd -- "$MAC_HOME"
+    fi
     exec dbus-run-session -- /bin/sh /opt/desktop.sh
 fi
 # All sockets live inside a network namespace containing only lo.
@@ -18,6 +23,7 @@ xsetroot -solid '#f6f5f1'
 openbox --config-file /opt/openbox.xml >/tmp/wm.log 2>&1 &
 websockify --unix-listen=/tmp/desktop.ws --unix-target=/tmp/desktop.rfb >/tmp/ws.log 2>&1 &
 export XDG_CURRENT_DESKTOP=GNOME
+export GTK_USE_PORTAL=0
 export BROWSER=/opt/browser
 xdg-mime default com.anthropic.Claude.desktop x-scheme-handler/claude
 xdg-mime default paired-browser.desktop x-scheme-handler/http x-scheme-handler/https

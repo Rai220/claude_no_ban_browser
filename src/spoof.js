@@ -174,6 +174,7 @@ const strCompare = String.prototype.localeCompare;
 patch(String.prototype, "localeCompare", function localeCompare(that, l, o) { return strCompare.call(this, that, loc(l), o); });
 
 // --- геолокация ---
+if (denyLocation) return;
 const GEO = ID.geo;
 function position() {
   const c = { latitude: GEO.latitude, longitude: GEO.longitude, accuracy: GEO.accuracy, altitude: null, altitudeAccuracy: null, heading: null, speed: null };

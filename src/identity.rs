@@ -24,10 +24,24 @@ pub struct Identity {
     /// Системная локаль (форматы дат/чисел, Intl по умолчанию), например en-US.
     pub locale: String,
     /// Часовой пояс IANA, например America/New_York.
+    #[serde(default = "utc")]
     pub timezone: String,
     /// Геопозиция для navigator.geolocation; None — сайтам отказывается в доступе.
     #[serde(default)]
     pub geo: Option<Geo>,
+}
+
+fn utc() -> String {
+    "UTC".into()
+}
+
+/// Имя из профиля может стать TZ и частью пути в дереве zoneinfo.
+fn timezone_name(value: &str) -> bool {
+    value.len() <= 128 && value.split('/').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-+".contains(&b))
+    })
 }
 
 impl Identity {
@@ -43,12 +57,7 @@ impl Identity {
         if !tag_ok(&self.locale) {
             return Err("локаль: тег вида en-US".into());
         }
-        if self.timezone.is_empty()
-            || !self
-                .timezone
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "/_-+".contains(c))
-        {
+        if !timezone_name(&self.timezone) {
             return Err("часовой пояс: имя IANA вида Asia/Dubai".into());
         }
         if let Some(g) = &self.geo
@@ -126,17 +135,23 @@ pub fn presets() -> Vec<(String, Identity)> {
         .collect()
 }
 
-/// Скрипт подмены, внедряется во все фреймы до скриптов страницы.
-pub fn spoof_script(id: &Identity) -> String {
-    let cfg = serde_json::json!({
-        "languages": id.languages,
-        "locale": id.locale,
-        "timezone": id.timezone,
-        "geo": id.geo,
-    });
+/// Политика геолокации нужна и профилям без пресета. Применяем её
+/// до настройки Intl, чтобы ошибка браузера в Intl не снимала запрет.
+pub fn page_script(id: Option<&Identity>, desktop: bool) -> String {
+    let cfg = id.map(|i| serde_json::json!({
+        "languages": i.languages,
+        "locale": i.locale,
+        "timezone": i.timezone,
+        "geo": if desktop { None } else { i.geo.as_ref() },
+    }));
+    let identity = if let Some(cfg) = cfg {
+        format!("const __MB_ID = {cfg};\n{}", include_str!("spoof.js"))
+    } else {
+        String::new()
+    };
     format!(
-        "(function(){{ const __MB_ID = {cfg};\n{}\n}})();",
-        include_str!("spoof.js")
+        "(function(){{ const desktopProfile = {desktop};\n{}\n{identity}\n}})();",
+        include_str!("deny_location.js")
     )
 }
 
@@ -149,6 +164,32 @@ mod tests {
         for (name, p) in presets() {
             p.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+    }
+
+    #[test]
+    fn timezone_has_no_path_or_option_components() {
+        for tz in ["Etc/GMT+3", "UTC", "America/Argentina/Buenos_Aires", "America/New_York"] {
+            assert!(timezone_name(tz));
+        }
+        for tz in ["", "/UTC", "UTC/", "Asia//Dubai", "America/../UTC", ".hidden", "Asia/-local", ":UTC", "AA BB"] {
+            assert!(!timezone_name(tz));
+        }
+        assert!(!timezone_name(&"a".repeat(129)));
+        let mut raw = serde_json::to_value(&presets()[0].1).unwrap();
+        raw.as_object_mut().unwrap().remove("timezone");
+        assert_eq!(serde_json::from_value::<Identity>(raw).unwrap().timezone, "UTC");
+    }
+
+    #[test]
+    fn desktop_page_does_not_receive_preset_coordinates() {
+        let (_, us) = &presets()[0];
+        let script = page_script(Some(us), true);
+        assert!(script.contains("America/New_York"));
+        assert!(script.contains(r#""geo":null"#));
+        assert!(!script.contains("40.7128"));
+        assert!(page_script(Some(us), false).contains("40.7128"));
+        assert!(page_script(None, true).contains("PERMISSION_DENIED"));
+        assert!(!page_script(None, false).contains("Intl.DateTimeFormat"));
     }
 
     #[test]

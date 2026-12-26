@@ -15,9 +15,11 @@ final class MacAccess: NSObject {
     private var ready = false
     private var profile = ""
     private let menu = NSMenu(title: "Доступ Mac")
+    private var mode = "off"
+    private let homeItem = NSMenuItem(title: "Файлы Mac…", action: #selector(homeSettings), keyEquivalent: "")
     private let choose = NSMenuItem(title: "Выбрать папку…", action: #selector(selectFolder), keyEquivalent: "")
     private let tabItem = NSMenuItem(title: "Разрешить работу с вкладкой…", action: #selector(shareTab), keyEquivalent: "")
-    private let revoke = NSMenuItem(title: "Отключить весь доступ", action: #selector(stop), keyEquivalent: ".")
+    private let revoke = NSMenuItem(title: "Отключить доступ через MCP", action: #selector(stop), keyEquivalent: ".")
 
     init(main: NSMenu, window: NSWindow, send: @escaping (String) -> Void) {
         self.window = window
@@ -26,6 +28,10 @@ final class MacAccess: NSObject {
         super.init()
         menu.autoenablesItems = false
         for item in [choose, screenItem, tabItem, revoke] { item.target = self }
+        homeItem.target = self
+        homeItem.isEnabled = false
+        menu.addItem(homeItem)
+        menu.addItem(.separator())
         menu.addItem(choose)
         menu.addItem(screenItem)
         menu.addItem(tabItem)
@@ -39,13 +45,14 @@ final class MacAccess: NSObject {
     private func update() {
         var parts = ["Claude US"]
         if !profile.isEmpty { parts.append(profile) }
+        if mode != "off" { parts.append(mode == "rw" ? "Mac · запись" : "Mac · чтение") }
         if let folder {
             parts.append(folder + (writable ? " (изменения)" : " (чтение)"))
         }
         if sharedScreen { parts.append("Экран по запросу") }
         if tab { parts.append("Вкладка разрешена") }
         window?.title = parts.joined(separator: " · ")
-        choose.title = folder == nil ? "Выбрать папку…" : "Сменить папку…"
+        choose.title = folder == nil ? "Выбрать папку для MCP…" : "Сменить папку MCP…"
         tabItem.title = tab ? "Отключить вкладку" : "Разрешить работу с вкладкой…"
         screenItem.title = sharedScreen ? "Отключить экран" : "Выбрать экран…"
         screenItem.isEnabled = ready
@@ -54,7 +61,35 @@ final class MacAccess: NSObject {
         revoke.isEnabled = ready && (folder != nil || tab || sharedScreen)
     }
 
+    @objc private func homeSettings() {
+        guard let window, window.attachedSheet == nil else { return }
+        let prompt = NSAlert()
+        prompt.messageText = "Файлы Mac · " + profile
+        prompt.informativeText = """
+        Режим для следующего запуска профиля. При разрешении записи все процессы клиента могут изменять и удалять файлы в домашней папке Mac без дополнительных запросов. Служебные каталоги скрыты. Настройки MCP действуют отдельно.
+
+        Завершите это окно и откройте приложение заново, чтобы применить изменение.
+        """
+        prompt.addButton(withTitle: "Не подключать")
+        prompt.addButton(withTitle: "Только чтение")
+        prompt.addButton(withTitle: "Чтение и запись")
+        prompt.addButton(withTitle: "Отмена").keyEquivalent = "\u{1b}"
+        prompt.beginSheetModal(for: window) { result in
+            let index = result.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            let values = ["off", "ro", "rw"]
+            if values.indices.contains(index) { self.send("NEXT-HOME " + values[index]) }
+        }
+    }
+
     func handle(_ line: String) {
+        if line.hasPrefix("MAC-HOME ") {
+            let parts = line.split(separator: " ")
+            guard parts.count == 3 else { return }
+            mode = String(parts[1])
+            let title = mode == "rw" ? "чтение и запись" : (mode == "ro" ? "только чтение" : "отключены")
+            homeItem.title = "Файлы Mac · " + title + "…"
+            homeItem.isEnabled = true
+        }
         if line.hasPrefix("PROFILE ") { profile = String(line.dropFirst(8)) }
         if line.hasPrefix("SNAPSHOT ") {
             let id = String(line.dropFirst(9))

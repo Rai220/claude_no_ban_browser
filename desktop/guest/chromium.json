@@ -4,6 +4,7 @@
     "ProxyServer": "http://127.0.0.1:17841",
     "ProxyBypassList": "localhost;127.0.0.1;[::1]"
   },
+  "DefaultGeolocationSetting": 2,
   "QuicAllowed": false,
   "DnsOverHttpsMode": "off",
   "BackgroundModeEnabled": false,

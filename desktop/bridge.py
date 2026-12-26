@@ -3,8 +3,10 @@ import asyncio
 import contextlib
 import ipaddress
 import re
+import socket
 import struct
 import sys
+import time
 
 # Only the guest initiates streams. The high bit marks a CONNECT request.
 # A zero payload closes a stream. Frames never contain host commands.
@@ -17,8 +19,86 @@ LIMIT = 128
 ACK = 0xffffffff
 BATCH = 8
 OK = b"HTTP/1.1 200 Connection Established\r\n\r\n"
-FAIL = b"HTTP/1.1 502 Tunnel unavailable\r\nConnection: close\r\n\r\n"
+FAIL = b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
 BAD = b"HTTP/1.1 400 CONNECT required\r\nConnection: close\r\n\r\n"
+
+
+# Decide from the CONNECT authority *before* resolving it. A protected host
+# always goes to SSH by name, even when its tunnel is unavailable.
+SSH_DOMAINS = (
+    'claude.ai', 'claude.com', 'claude.dev', 'claude.site', 'claudeusercontent.com',
+    'claudeusercontent.net', 'claudemcpcontent.com', 'anthropic.com', 'anthropic.ai',
+    'anthropicusercontent.com',
+)
+BLOCKED_DOMAINS = (
+    'localhost', 'local', 'localdomain', 'lan', 'internal', 'home', 'corp', 'arpa',
+    'onion', 'invalid', 'test',
+    # Block dedicated location services; general-purpose Google APIs are public.
+    'geolocation.googleapis.com', 'location.googleapis.com',
+    'location.services.mozilla.com', 'location.apple.com', 'gs-loc.apple.com',
+)
+LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+
+
+def route(host):
+    if not isinstance(host, str) or not host.isascii():
+        return 'blocked'
+    host = host.lower().removesuffix('.')
+    if not 1 <= len(host) <= 253:
+        return 'blocked'
+    parts = host.split('.')
+    # A real DNS suffix rules out IP literals, short/hex/octal IPv4 spellings,
+    # search-list aliases, and zone-scoped IPv6 addresses.
+    if (len(parts) < 2 or not all(LABEL.fullmatch(label) for label in parts)
+            or not (parts[-1].isalpha() or parts[-1].startswith('xn--'))):
+        return 'blocked'
+    if any(host == suffix or host.endswith('.' + suffix) for suffix in BLOCKED_DOMAINS):
+        return 'blocked'
+    if any(host == suffix or host.endswith('.' + suffix) for suffix in SSH_DOMAINS):
+        return 'ssh'
+    return 'direct'
+
+
+def public_addresses(host, port):
+    # Query an absolute DNS name once. Reject mixed public/private answers;
+    # the connect call below must use precisely the vetted numeric address.
+    results = socket.getaddrinfo(host + '.', port, socket.AF_UNSPEC, socket.SOCK_STREAM,
+                                 socket.IPPROTO_TCP, socket.AI_CANONNAME)
+    addresses = []
+    for family, _, _, canonical, target in results:
+        ip = ipaddress.ip_address(target[0])
+        if (family not in (socket.AF_INET, socket.AF_INET6)
+                or canonical and route(canonical) != 'direct'
+                or not ip.is_global or ip.is_multicast or ip.is_reserved
+                or (ip.version == 6 and (ip.ipv4_mapped or ip.sixtofour or ip.teredo
+                                         or ip.scope_id or ip.is_site_local or target[3]))):
+            raise OSError('Non-public destination')
+        addresses.append((family, (str(ip), port)))
+    return addresses
+
+
+def connect(tunnel, host, port):
+    via = route(host)
+    if via == 'blocked':
+        raise ValueError('Blocked destination')
+    host = host.lower().removesuffix('.')
+    if via == 'ssh':
+        return socks(tunnel, host, port)
+
+    deadline = time.monotonic() + 20
+    for family, target in public_addresses(host, port):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(min(5, remaining))
+            sock.connect(target)
+            sock.setblocking(False)
+            return sock
+        except OSError:
+            sock.close()
+    raise OSError('Direct connection failed')
 
 
 def destination(line):
@@ -32,7 +112,7 @@ def destination(line):
 
 
 def socks(tunnel, host, port):
-    """The sole uplink: a socket from claude_us. Pass the name to SSH unchanged."""
+    """Ask the selected minibrowser SSH tunnel to resolve and connect."""
     s = tunnel.connect()
     def read(n):
         data = bytearray()
@@ -126,9 +206,9 @@ class Link(asyncio.Protocol):
             else:
                 try:
                     host, port = destination(request)
-                    s = await asyncio.to_thread(socks, self.tunnel, host, port)
+                    s = await asyncio.to_thread(connect, self.tunnel, host, port)
                     reader, writer = await asyncio.open_connection(sock=s)
-                    self.on_connect(host, port)
+                    self.on_connect(host.lower().removesuffix('.'), port)
                 except (ValueError, OSError, KeyError, RuntimeError):
                     await self.send(channel, FAIL)
                     return

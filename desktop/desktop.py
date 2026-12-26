@@ -1,8 +1,7 @@
 #!/usr/bin/python3
-"""Claude US desktop. No host networking for the guest, only SSH CONNECT over stdio."""
+"""Claude US desktop. Isolated guest with split HTTPS CONNECT routing over stdio."""
 import contextlib
 import fcntl
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -19,6 +18,8 @@ HOME = Path.home()
 DATA = HOME / 'Library/Application Support/Claude US'
 PODMAN = '/opt/homebrew/bin/podman'
 VM = 'podman-machine-default'
+SSH_CHECK = 'https://downloads.claude.ai/claude-desktop/key.asc'
+DIRECT_CHECK = 'https://example.com/'
 TEST = sys.argv[1:2] == ['--network-test']
 os.umask(0o077)
 os.environ['PATH'] = '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
@@ -29,6 +30,7 @@ sys.path.insert(0, str(HERE))
 import bridge
 from window_server import Viewer
 import transport
+import mac_home
 from companion import Companion
 from mac_tools import MacTools
 
@@ -85,6 +87,7 @@ def keyring_key(file):
 class Desktop:
     def __init__(self, pair):
         self.pair = pair
+        self.mac = mac_home.MacHome(pair, test=TEST)
         self.name = ('claude-us-check-' if TEST else 'claude-us-desktop-') + transport.identity(pair)
         self.volume, self.keyfile = transport.storage(pair)
         self.tunnel = self.companion = self.tools = None
@@ -92,12 +95,18 @@ class Desktop:
         self.online = threading.Event()
         self.quit = threading.Event()
         self.claude_connected = threading.Event()
+        self.ssh_check = threading.Event()
+        self.direct_check = threading.Event()
         self.container = self.app = self.viewer = self.link = None
         self.vm = []
         self.tag = secrets.token_hex(12)
 
     def connect(self, host, port):
-        if port == 443 and host in ('claude.ai', 'assets-proxy.anthropic.com'):
+        if port == 443 and host == 'downloads.claude.ai' and bridge.route(host) == 'ssh':
+            self.ssh_check.set()
+        if port == 443 and host == 'example.com' and bridge.route(host) == 'direct':
+            self.direct_check.set()
+        if port == 443 and host in ('claude.ai', 'assets-proxy.anthropic.com') and bridge.route(host) == 'ssh':
             self.claude_connected.set()
 
     def run(self, *args, **kw):
@@ -113,6 +122,7 @@ class Desktop:
     def start(self):
         self.tunnel = transport.Tunnel(self.pair, self.quit, self.online)
         say('PROFILE ' + self.pair['profile'])
+        say('MAC-HOME ' + self.mac.mode + ' ' + self.mac.zone)
         say('STATUS Проверяю Podman и образ Claude Desktop…')
         self.vm = machine()
         image = (HERE / 'image-id').read_text().strip()
@@ -135,6 +145,7 @@ class Desktop:
              '--network=none', '--hostname=' + self.name, '--http-proxy=false', '--read-only', '--init',
              '--cap-drop=all', '--cap-add=SYS_CHROOT', '--security-opt=no-new-privileges',
              '--shm-size=512m', '--pids-limit=1024', '--stop-timeout=3']
+        cmd += self.mac.args()
         if TEST:
             cmd += ['--tmpfs=/home/claude:rw,mode=1777']
         else:
@@ -157,9 +168,8 @@ class Desktop:
             time.sleep(.2)
         else:
             raise RuntimeError('Контейнер Claude US не запустился.')
-        mounts = [(m['Type'], m.get('Name'), m['Destination']) for m in meta['Mounts'] if m['Type'] != 'tmpfs']
         if (meta['HostConfig']['NetworkMode'] != 'none' or meta['HostConfig']['Privileged']
-                or mounts != ([] if TEST else [('volume', self.volume, '/home/claude')])):
+                or not self.mac.check(meta, self.volume, test=TEST)):
             raise RuntimeError('Изоляция контейнера не подтверждена. Запуск остановлен.')
         if (meta.get('Image') != image or not re.fullmatch('[0-9a-f]{64}', meta.get('Id', ''))
                 or str(meta.get('Config', {}).get('User')) != '1000:1000'):
@@ -169,7 +179,7 @@ class Desktop:
         if TEST:
             say(check)
         say('STATUS Проверяю HTTPS через туннель…')
-        self.curl('https://example.com/')
+        self.require_vendor_route()
         if TEST:
             self.test_isolation()
         if self.quit.is_set():
@@ -236,27 +246,37 @@ class Desktop:
             if self.tools:
                 self.tools.check()
 
+    def require_vendor_route(self):
+        self.ssh_check.clear()
+        if (not self.online.is_set() or 'BEGIN PGP PUBLIC KEY BLOCK' not in self.curl(SSH_CHECK)
+                or not self.ssh_check.is_set()):
+            raise RuntimeError('Проверка адреса Claude через SSH не прошла.')
+
     def test_isolation(self):
         # Test loss *before* starting Claude. Never launch any vendor process on a detached guest.
         if self.app is not None:
             raise RuntimeError('Нельзя отключить туннель при работающем Claude Desktop.')
-        ip = self.curl('https://api.ipify.org/')
-        ipaddress.ip_address(ip)
-        say('HTTPS egress ' + ip)
+        say('PASS downloads.claude.ai via SSH')
+        self.direct_check.clear()
+        if not self.curl(DIRECT_CHECK) or not self.direct_check.is_set():
+            raise RuntimeError('Прямое соединение с внешним сайтом не удалось.')
+        say('PASS example.com via Mac')
         self.tunnel.stop()
         try:
-            self.curl('https://example.com/', 5)
+            self.curl(SSH_CHECK, 5)
         except sp.CalledProcessError as exc:
             if exc.returncode not in (22, 28, 56):
                 raise
         else:
-            raise RuntimeError('При отключённом SSH запрос прошёл.')
+            raise RuntimeError('Адрес Claude доступен без SSH.')
         self.run('python3', '-I', '/opt/check.py')
-        say('PASS Desktop detached, request failed, direct routes still unavailable')
+        self.direct_check.clear()
+        if not self.curl(DIRECT_CHECK) or not self.direct_check.is_set():
+            raise RuntimeError('Прямой маршрут зависит от состояния SSH.')
+        say('PASS SSH offline: Claude denied, example.com still direct')
         self.tunnel.start()
-        if self.curl('https://api.ipify.org/') != ip:
-            raise RuntimeError('Не удалось подтвердить восстановление.')
-        say('PASS minibrowser tunnel reacquired, same IP before application launch')
+        self.require_vendor_route()
+        say('PASS protected route restored before application launch')
 
     def close(self):
         self.quit.set()
@@ -298,15 +318,18 @@ def choose(args):
         return profiles[0]
     if TEST:
         raise RuntimeError('Укажите профиль для проверки: ./check.sh ' + ' | '.join(p['profile'] for p in profiles))
-    say('CHOOSE ' + json.dumps(profiles, separators=(',', ':')))
+    rows = [{**p, 'access': mac_home.mode_for(p)} for p in profiles]
+    say('CHOOSE ' + json.dumps(rows, separators=(',', ':')))
     selected = sys.stdin.readline(128).strip().split()
     if not selected:
         return None
-    if len(selected) != 3 or selected[0] != 'SELECT':
+    if len(selected) not in (3, 4) or selected[0] != 'SELECT':
         raise RuntimeError('Некорректный выбор туннеля.')
-    pair = transport.load_pair(*selected[1:])
+    pair = transport.load_pair(*selected[1:3])
     if pair not in profiles:
         raise RuntimeError('Список профилей изменился. Откройте Claude US заново.')
+    if len(selected) == 4:
+        mac_home.save_mode(pair, selected[3])
     return pair
 
 
@@ -330,7 +353,13 @@ def main():
     if not TEST:
         def lifetime():
             for line in sys.stdin:
-                if d.tools and line.startswith(('FOLDER ', 'WRITE ', 'TAB', 'REVOKE', 'SCREEN', 'FRAME ')):
+                if line.startswith('NEXT-HOME '):
+                    try:
+                        mac_home.save_mode(d.pair, line.strip().split(' ', 1)[1])
+                        say('NOTICE Режим доступа к файлам сохранён. Он изменится после перезапуска окна.')
+                    except (ValueError, OSError, IndexError):
+                        say('NOTICE Не удалось сохранить режим доступа к файлам.')
+                elif d.tools and line.startswith(('FOLDER ', 'WRITE ', 'TAB', 'REVOKE', 'SCREEN', 'FRAME ')):
                     d.tools.action(line.strip())
                 elif d.companion:
                     d.companion.action(line.strip())

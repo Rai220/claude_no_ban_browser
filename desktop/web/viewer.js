@@ -60,7 +60,7 @@ window.hostKey = (key, text) => {
 setInterval(async () => {
     try {
         const state = await (await fetch('status', {cache: 'no-store'})).text();
-        notice.textContent = state === 'ready' ? '' : 'Нет связи с SSH-сервером. Прямой доступ заблокирован.';
+        notice.textContent = state === 'ready' ? '' : 'Нет связи с SSH-сервером. Соединения с Claude заблокированы.';
     } catch {
         notice.textContent = 'Связь с локальной службой прервана';
     }

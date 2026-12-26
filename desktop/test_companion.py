@@ -19,8 +19,8 @@ PAIR = {'profile': 'example', 'store_id': 'a' * 32}
 
 
 class ProfileSelection(unittest.TestCase):
-    first = {**PAIR, 'country': 'US'}
-    second = {'profile': 'second', 'store_id': 'b' * 32, 'country': 'AE'}
+    first = {**PAIR, 'country': 'US', 'timezone':'America/New_York'}
+    second = {'profile': 'second', 'store_id': 'b' * 32, 'country': 'AE', 'timezone':'Asia/Dubai'}
 
     def test_no_implicit_fallback(self):
         with patch.object(transport, 'profiles', return_value=[]):
@@ -35,7 +35,7 @@ class ProfileSelection(unittest.TestCase):
             selection = 'SELECT second ' + self.second['store_id'] + '\n'
             with patch.object(desktop.sys, 'stdin', io.StringIO(selection)):
                 self.assertEqual(desktop.choose([]), self.second)
-            self.assertEqual(json.loads(output.call_args.args[0].split(' ', 1)[1]), options)
+            self.assertEqual(json.loads(output.call_args.args[0].split(' ', 1)[1]), [{**p, 'access': 'off'} for p in options])
             with patch.object(desktop.sys, 'stdin', io.StringIO('')):
                 self.assertIsNone(desktop.choose([]))
             self.assertEqual(desktop.choose(['--profile', 'example', self.first['store_id']]), self.first)
@@ -207,6 +207,8 @@ class TestHandoff(unittest.TestCase):
             self.assertEqual(args[0][args[0].index('--noproxy') + 1], '')
             self.assertEqual(args[0][args[0].index('--proxy') + 1], 'http://127.0.0.1:17841')
             self.assertEqual(opts['env'], {})
+            self.assertEqual(args[0][-1],desktop.SSH_CHECK)
+            self.assertEqual(desktop.bridge.route('downloads.claude.ai'),'ssh')
 
     def test_callback_offline_never_executes(self):
         stream = io.TextIOWrapper(io.BytesIO(RETURN.encode() + b'\n'))

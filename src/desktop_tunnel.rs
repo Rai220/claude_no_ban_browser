@@ -20,6 +20,7 @@ struct Choice {
     profile: String,
     store_id: String,
     country: String,
+    timezone: String,
 }
 
 fn choice(profile: &Profile) -> Option<Choice> {
@@ -36,10 +37,17 @@ fn choice(profile: &Profile) -> Option<Choice> {
     {
         return None;
     }
+    let timezone = profile.identity.as_ref().map_or("UTC", |id| id.timezone.as_str());
+    // Не предлагаем Desktop неизвестный пояс, при котором libc могла бы
+    // незаметно перейти на системное время. Синтаксис проверен в validate().
+    if !std::path::Path::new("/usr/share/zoneinfo").join(timezone).is_file() {
+        return None;
+    }
     Some(Choice {
         profile: profile.name.clone(),
         store_id: profile.store_id.clone(),
         country,
+        timezone: timezone.to_owned(),
     })
 }
 
@@ -234,10 +242,18 @@ mod tests {
         let mut p = fixture();
         assert_eq!(
             serde_json::to_value(choice(&p)).unwrap(),
-            serde_json::json!({"profile":"Demo","store_id":p.store_id,"country":""})
+            serde_json::json!({"profile":"Demo","store_id":p.store_id,"country":"","timezone":"UTC"})
         );
         p.identity = Some(crate::identity::presets().remove(0).1);
         assert_eq!(choice(&p).unwrap().country.len(), 2);
+        assert_eq!(choice(&p).unwrap().timezone, "America/New_York");
+        p.identity.as_mut().unwrap().timezone = "Unknown/Invalid".into();
+        assert!(choice(&p).is_none());
+        p.identity.as_mut().unwrap().timezone = "Asia/Dubai".into();
+        assert_eq!(choice(&p).unwrap().timezone, "Asia/Dubai");
+        p.identity.as_mut().unwrap().timezone = "/etc/localtime".into();
+        assert!(choice(&p).is_none());
+        p.identity.as_mut().unwrap().timezone = "UTC".into();
         p.identity.as_mut().unwrap().country.clear();
         assert!(choice(&p).is_none());
         p.identity = None;

@@ -48,7 +48,7 @@ fn private_file(m: &fs::Metadata) -> bool {
     m.is_file() && m.uid() == uid() && m.nlink() == 1 && m.mode() & 0o777 == 0o600
 }
 
-fn enabled(dir: &Path) -> bool {
+pub(super) fn enabled(dir: &Path) -> bool {
     private_dir(dir) && fs::symlink_metadata(dir.join("enabled")).is_ok_and(|m| private_file(&m))
 }
 
