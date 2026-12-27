@@ -599,6 +599,8 @@ impl App {
         let s = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         match s("cmd").as_str() {
             "ready" => {
+                #[cfg(windows)]
+                self.ui("ui.windowsTools()".into());
                 self.push_net_state();
                 self.push_bookmarks();
                 self.push_tabs();
@@ -610,6 +612,15 @@ impl App {
                 self.layout();
             }
             op @ ("appStatus" | "appInstall" | "appOpen") => self.app_action(op, &s("app")),
+            #[cfg(windows)]
+            "windowsSetup" => {
+                if crate::self_command()
+                    .and_then(|mut c| c.arg("--windows-setup").spawn().map_err(|e| e.to_string()))
+                    .is_err()
+                {
+                    self.toast("Не удалось открыть настройку Windows.", true);
+                }
+            }
             "go" => self.navigate(normalize_input(&s("input"))),
             "home" => {
                 #[cfg(target_os = "macos")]

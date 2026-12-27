@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import signal
@@ -17,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'desktop')]
 import bridge
 import build
-from runtime import console_utf8, machine
+from runtime import DownloadProgress, console_utf8, machine, progress_text
 import transport
 
 PRESETS = {'us': ('us_harness', 'US'), 'uae': ('uae_harness', 'AE')}
@@ -128,7 +129,7 @@ def confirm(question):
         return False
 
 
-def prepare_image(opts, pair, vm):
+def prepare_image(opts, pair, vm, progress=None):
     image = image_id(vm)
     if image:
         return image
@@ -137,11 +138,28 @@ def prepare_image(opts, pair, vm):
     if opts.mode not in ('install', 'update') and not confirm(
             f'Нет актуального окружения CLI. Скачать зависимости через SSH «{opts.profile}» и собрать его?'):
         raise RuntimeError(f'Сборка отменена. Для установки выполните claude_{opts.preset} --update.')
+    if progress is not None:
+        return build.build(vm, pair, progress=progress)
     return build.build(vm, pair)
 
 
 def newer(candidate, current):
     return current is None or tuple(map(int, candidate.split('.'))) > tuple(map(int, current.split('.')))
+
+
+def _read_download(stream, events):
+    # Never forward raw subprocess output to a status message. Keep one
+    # reader for the pipe so SSH monitoring also continues on Windows.
+    last = 0
+    with stream:
+        for line in stream:
+            match = re.fullmatch(rb'MB-CLI ([0-9]{1,10}) ([0-9]{1,10})\r?\n', line)
+            if not match:
+                continue
+            count, total = map(int, match.groups())
+            if last <= count <= (total or 1024**3) <= 1024**3:
+                events.put((count, total or None))
+                last = count
 
 
 class Session:
@@ -262,9 +280,10 @@ class Session:
         if not self.online.is_set() or not self.link.is_alive() or self.container.poll() is not None:
             raise RuntimeError('Туннель недоступен.')
         result = sp.run(self.vm + ['exec', self.cid, *CLI, action],
-                        timeout=145, stdout=sp.PIPE, stderr=sp.DEVNULL, stdin=sp.DEVNULL)
+                        timeout=145, stdout=sp.PIPE, stderr=sp.PIPE, stdin=sp.DEVNULL)
         if result.returncode:
-            raise RuntimeError('Не удалось проверить версию CLI и подпись Anthropic через SSH.')
+            raise RuntimeError('Не удалось проверить версию CLI и подпись Anthropic через SSH.') from sp.CalledProcessError(
+                result.returncode, 'podman exec', stderr=result.stderr)
         value = result.stdout.decode('ascii').strip()
         if action == 'current' and value == '-':
             return None
@@ -272,7 +291,7 @@ class Session:
             raise RuntimeError('Некорректный номер версии CLI.')
         return value
 
-    def execute(self):
+    def execute(self, progress=None):
         if self.opts.mode == 'test':
             return self.diagnostic()
         self.tunnel.check()
@@ -288,11 +307,28 @@ class Session:
             # A prompt-only -p must get EOF, not an interactive pipe waiting for input.
             if self.opts.project:
                 cmd += ['--workdir=/project']
-        self.cli = sp.Popen(cmd + [self.cid, *CLI, self.opts.mode, *self.opts.args])
+        cmd += [self.cid, *CLI, self.opts.mode, *self.opts.args]
+        reader = None
+        if self.opts.mode == 'install' and progress is not None:
+            self.cli = sp.Popen(cmd + ['--progress'], stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL)
+            events = queue.SimpleQueue()
+            reader = threading.Thread(target=_read_download, args=(self.cli.stdout, events), daemon=True)
+            reader.start()
+
+            def report():
+                while not events.empty():
+                    progress('Claude Code ' + self.opts.args[0], *events.get_nowait())
+        else:
+            self.cli = sp.Popen(cmd)
         while self.cli.poll() is None:
             if self.quit.wait(.25) or self.container.poll() is not None or not self.link.is_alive():
                 raise RuntimeError('Канал CLI закрыт.')
             self.tunnel.check()
+            if reader:
+                report()
+        if reader:
+            reader.join(timeout=2)
+            report()
         return self.cli.returncode
 
     def close(self):
@@ -313,12 +349,12 @@ class Session:
                 self.tunnel.stop()
 
 
-def run_session(opts, pair, vm, image, *, offer=True):
+def run_session(opts, pair, vm, image, *, offer=True, progress=None):
     session = Session(opts, pair, vm, image)
     try:
         session.start()
         if opts.mode in ('test', 'install'):
-            return session.execute()
+            return session.execute(progress)
         current = session.metadata('current')
         if opts.mode == 'run' and not offer:
             if not current:
@@ -351,14 +387,14 @@ def run_session(opts, pair, vm, image, *, offer=True):
         elif opts.mode == 'update':
             # This container already has a temporary home and writable release volume.
             session.opts = replace(opts, mode='install', args=[candidate])
-            return session.execute()
+            return session.execute(progress)
     finally:
         session.close()
 
     # Do not expose an existing account or project to a new binary during smoke.
     install = Options(opts.preset, opts.profile, 'install', [candidate])
     try:
-        code = run_session(install, pair, vm, image)
+        code = run_session(install, pair, vm, image, progress=progress)
     except (RuntimeError, OSError, sp.SubprocessError):
         if not current:
             raise
@@ -367,18 +403,18 @@ def run_session(opts, pair, vm, image, *, offer=True):
         if not current:
             return code
         print('Обновление не завершено. Повторно проверяю установленную версию.', file=sys.stderr)
-    return run_session(opts, pair, vm, image, offer=False)
+    return run_session(opts, pair, vm, image, offer=False, progress=progress)
 
 
-def main(args):
+def main(args, progress=None):
     if not args or args in (['--help'], ['-h']) or args[1:] == ['--launcher-help']:
         print(HELP)
         return 0
     opts = options(args)
     pair = select_profile(opts)
     vm = machine()
-    image = prepare_image(opts, pair, vm)
-    return run_session(opts, pair, vm, image)
+    image = prepare_image(opts, pair, vm, progress=progress)
+    return run_session(opts, pair, vm, image, progress=progress)
 
 
 if __name__ == '__main__':
@@ -387,7 +423,12 @@ if __name__ == '__main__':
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        sys.exit(main(sys.argv[1:]))
+        notify = None
+        if sys.stderr.isatty():
+            def show_progress(*parts):
+                print('\r' + progress_text(*parts).ljust(80), end='', file=sys.stderr, flush=True)
+            notify = DownloadProgress(show_progress)
+        sys.exit(main(sys.argv[1:], progress=notify))
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, sp.SubprocessError) as exc:

@@ -39,6 +39,7 @@ const FILES: &[(&str, &[u8])] = sources![
     "desktop/build_portable.py",
     "desktop/companion.py",
     "desktop/deps.py",
+    "desktop/diagnostics.py",
     "desktop/download.py",
     "desktop/mac_folder.py",
     "desktop/mac_home.py",

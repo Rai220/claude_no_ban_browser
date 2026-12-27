@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
+from functools import lru_cache
 import http.client
 import os
 from pathlib import Path
@@ -64,7 +65,13 @@ def _address(url):
     return u.netloc, u.path
 
 
-def _copy(tunnel, url, out, limit, seconds, size=None, sha256=None):
+@lru_cache(maxsize=1)
+def _tls_context():
+    # Avoid reloading the Windows certificate store for hundreds of Debian packages.
+    return ssl.create_default_context()
+
+
+def _copy(tunnel, url, out, limit, seconds, size=None, sha256=None, *, progress=None, label='Загрузка…'):
     host, path = _address(url)
     deadline = time.monotonic() + seconds
     digest = hashlib.sha256()
@@ -74,7 +81,7 @@ def _copy(tunnel, url, out, limit, seconds, size=None, sha256=None):
         # and the local TLS implementation validates the certificate for that host.
         with bridge.socks(tunnel, host, 443) as raw:
             raw.settimeout(min(30, seconds))
-            with ssl.create_default_context().wrap_socket(raw, server_hostname=host) as tls:
+            with _tls_context().wrap_socket(raw, server_hostname=host) as tls:
                 tls.sendall(f'GET {path} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\n'
                             'Cache-Control: no-cache\r\nConnection: close\r\n\r\n'.encode('ascii'))
                 with http.client.HTTPResponse(tls) as response:
@@ -84,6 +91,9 @@ def _copy(tunnel, url, out, limit, seconds, size=None, sha256=None):
                     declared = response.length
                     if declared is not None and (declared > limit or (size is not None and declared != size)):
                         raise ValueError('Неверная длина ответа.')
+                    expected = size or declared or None
+                    if progress:
+                        progress(label, 0, expected)
                     while True:
                         if time.monotonic() >= deadline or tunnel.quit.is_set() or not tunnel.online.is_set():
                             raise OSError('SSH offline or timeout')
@@ -95,22 +105,28 @@ def _copy(tunnel, url, out, limit, seconds, size=None, sha256=None):
                             raise ValueError('Превышен допустимый размер загрузки.')
                         digest.update(block)
                         out.write(block)
+                        # Publish the final count only after verifying the complete response.
+                        if progress and (expected is None or total < expected):
+                            progress(label, total, expected)
     except (OSError, http.client.HTTPException) as exc:
         raise RuntimeError('Загрузка через SSH не удалась. Прямое подключение запрещено.') from exc
     if (not total or (size is not None and total != size)
             or (declared is not None and total != declared)
             or (sha256 is not None and digest.hexdigest() != sha256)):
         raise ValueError('Размер или SHA-256 не совпадает с подписанным индексом.')
+    if progress and expected is not None:
+        progress(label, total, expected)
 
 
-def download_file(tunnel, url, path, *, limit=MAX_PACKAGE, seconds=600, size=None, sha256=None):
+def download_file(tunnel, url, path, *, limit=MAX_PACKAGE, seconds=600, size=None, sha256=None,
+                  progress=None, label='Загрузка…'):
     """Atomically save a file. Callers supplying a static URL must pin its digest."""
     path = Path(path)
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     partial = Path(tmp.name)
     try:
         with tmp:
-            _copy(tunnel, url, tmp, limit, seconds, size, sha256)
+            _copy(tunnel, url, tmp, limit, seconds, size, sha256, progress=progress, label=label)
             tmp.flush()
             os.fsync(tmp.fileno())
         partial.replace(path)
@@ -140,7 +156,7 @@ def _verify(folder):
     ring = folder / 'vendor.gpg'
     common = [gpg, '--no-options', '--batch', '--homedir', folder, '--no-autostart',
               '--disable-dirmngr', '--no-auto-key-retrieve', '--no-auto-key-import']
-    opts = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    opts = dict(stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
     try:
         subprocess.run(common + ['--output', ring, '--dearmor', folder / 'key.asc'],
                        stdout=subprocess.DEVNULL, check=True, **opts)
@@ -230,7 +246,7 @@ def _latest(text, arch, expires, minimum):
     return matches[latest]
 
 
-def latest_desktop(pair, arch, *, minimum=MIN_VERSION, cancel=None):
+def latest_desktop(pair, arch, *, minimum=MIN_VERSION, cancel=None, progress=None):
     """Use the detached Release signature to authenticate Packages and its .deb digest."""
     if arch not in ARCHES:
         raise ValueError('Нужна архитектура arm64 или amd64.')
@@ -243,11 +259,14 @@ def latest_desktop(pair, arch, *, minimum=MIN_VERSION, cancel=None):
         _verify(folder)
         name, sha, size, expires = _index((folder / 'Release').read_text('utf-8'), arch)
         file = download_file(tunnel, STABLE + '/' + name, folder / 'Packages', limit=size,
-                             seconds=40, size=size, sha256=sha)
+                             seconds=40, size=size, sha256=sha, progress=progress,
+                             label='Индекс Claude Desktop')
+        if progress:
+            progress('Проверка версии…', 0, None)
         return _latest(file.read_text('utf-8'), arch, expires, minimum)
 
 
-def fetch_desktop(pair, release, dest_path, *, cancel=None):
+def fetch_desktop(pair, release, dest_path, *, cancel=None, progress=None):
     if (release.valid_until <= datetime.now(timezone.utc)
             or version_key(release.version) < version_key(MIN_VERSION)
             or release.url != APT + '/' + _filename(release.version, release.arch)
@@ -255,4 +274,5 @@ def fetch_desktop(pair, release, dest_path, *, cancel=None):
         raise ValueError('Неверные или устаревшие данные пакета. Проверьте обновления заново.')
     with _tunnel(pair, cancel) as tunnel:
         return download_file(tunnel, release.url, dest_path, limit=release.size,
-                             size=release.size, sha256=release.sha256)
+                             size=release.size, sha256=release.sha256, progress=progress,
+                             label='Claude Desktop ' + release.version)

@@ -60,6 +60,7 @@ jobs:
           python -IB desktop/test_updates.py
           python -IB desktop/test_app_terminal.py
           python -IB desktop/test_browser_apps.py
+          python -IB desktop/test_diagnostics.py
           python -IB server/test_server.py
           python -B desktop/test_bridge.py
           python -IB desktop/portable.py --help

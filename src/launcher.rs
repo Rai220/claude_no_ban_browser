@@ -19,6 +19,9 @@ const HTML: &str = include_str!("launcher.html");
 
 enum Ev {
     Ipc(String),
+    KeyGenerated(Result<crate::ssh_keygen::Generated, String>),
+    #[cfg(windows)]
+    WindowsSetup(Vec<crate::windows_setup::Component>, Option<String>),
     CheckDone { token: u64, result: Result<String, String> },
     Resolved { token: u64, text: String },
     Tick,
@@ -27,6 +30,9 @@ enum Ev {
 struct Launcher {
     view: WebView,
     events: EventLoopProxy<Ev>,
+    generating: bool,
+    #[cfg(windows)]
+    installing: bool,
 }
 
 fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
@@ -93,7 +99,29 @@ impl Launcher {
                     .map(|(title, id)| json!({ "name": title, "identity": id }))
                     .collect();
                 self.ui(format!("ui.setPresets({})", js(presets)));
+                self.ui(format!("ui.serverScript({})", js(include_str!("../server/setup.sh").replace("\r\n", "\n"))));
+                #[cfg(windows)]
+                self.ui(format!("ui.windowsTools({})", std::env::args().nth(1).as_deref() == Some("--windows-setup")));
                 self.render();
+            }
+            "generateKey" if !self.generating => {
+                self.generating = true;
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    let _ = events.send_event(Ev::KeyGenerated(crate::ssh_keygen::generate()));
+                });
+            }
+            #[cfg(windows)]
+            action @ ("checkWindows" | "installWindows") if !self.installing => {
+                let install = action == "installWindows";
+                if install && msg["confirmedDirect"] != true { return; }
+                let id = msg["component"].as_str().unwrap_or_default().to_owned();
+                self.installing = true;
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    let error = if install { crate::windows_setup::install(&id).err() } else { None };
+                    let _ = events.send_event(Ev::WindowsSetup(crate::windows_setup::status(), error));
+                });
             }
             "open" => match self.open(&name) {
                 Ok(true) => {}
@@ -403,8 +431,12 @@ pub fn run() -> ! {
             })
             .with_navigation_handler(crate::desktop::local_navigation())
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
-        crate::desktop::launcher(builder, &window)
-            .expect("не удалось создать окно профилей")
+        crate::desktop::launcher(builder, &window).unwrap_or_else(|_| {
+            #[cfg(windows)]
+            crate::windows_setup::offer_webview();
+            eprintln!("Не удалось создать окно профилей.");
+            std::process::exit(1)
+        })
     };
 
     // Раз в 2 с обновляем отметки «открыт».
@@ -421,13 +453,29 @@ pub fn run() -> ! {
     std::thread::spawn(tunnel::cleanup_orphans);
     std::thread::spawn(migrate_keys_to_vault);
 
-    let mut app = Launcher { view, events };
+    let mut app = Launcher {
+        view, events, generating: false,
+        #[cfg(windows)]
+        installing: false,
+    };
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep = (&menu, &window);
         match event {
             Event::UserEvent(Ev::Ipc(body)) => app.on_ipc(&body, &window),
             Event::UserEvent(Ev::Tick) => app.render(),
+            #[cfg(windows)]
+            Event::UserEvent(Ev::WindowsSetup(components, error)) => {
+                app.installing = false;
+                app.ui(format!("ui.windowsStatus({}, {})", js(components), js(error)));
+            }
+            Event::UserEvent(Ev::KeyGenerated(result)) => {
+                app.generating = false;
+                match result {
+                    Ok(key) => app.ui(format!("ui.keyGenerated({}, null)", js(key))),
+                    Err(e) => app.ui(format!("ui.keyGenerated(null, {})", js(e))),
+                }
+            }
             Event::UserEvent(Ev::CheckDone { token, result }) => {
                 let (ok, text) = match result {
                     Ok(t) => (true, t),

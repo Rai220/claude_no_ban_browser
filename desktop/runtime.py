@@ -5,10 +5,43 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
 VM = 'podman-machine-default'
+
+
+class DownloadProgress:
+    """Throttle streaming byte counts, but always report new stages and completion."""
+    def __init__(self, send):
+        self.send = send
+        self.last = None
+        self.when = 0
+        self.lock = threading.Lock()
+
+    def __call__(self, label, downloaded, total):
+        if type(downloaded) is not int or downloaded < 0:
+            return
+        if type(total) is not int or total <= 0 or downloaded > total:
+            total = None
+        with self.lock:
+            now = time.monotonic()
+            state = (label, downloaded, total)
+            if state == self.last:
+                return
+            if (self.last and self.last[0] == label and self.last[2] == total
+                    and downloaded != total and now - self.when < .20):
+                return
+            self.when, self.last = now, state
+            self.send(label, downloaded, total)
+
+
+def progress_text(label, downloaded, total):
+    if total:
+        return (f'{label} · {100 * downloaded // total}% · '
+                f'{downloaded / 2**20:.1f} из {total / 2**20:.1f} МиБ')
+    return f'{label} · {downloaded / 2**20:.1f} МиБ' if downloaded else label
 
 
 def console_utf8():
@@ -45,7 +78,7 @@ def browser_binary():
 def _json(args, timeout=20):
     try:
         data = subprocess.check_output(args, stdin=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, timeout=timeout)
+                                       stderr=subprocess.PIPE, timeout=timeout)
         return json.loads(data)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         raise RuntimeError('Проверьте Podman, локальную машину и права доступа.') from exc
@@ -92,7 +125,7 @@ def machine():
         vm = inspect()
         if vm['State'] == 'stopped':
             subprocess.run([podman, 'machine', 'start', VM], check=True, timeout=120,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         for _ in range(60):
             vm = inspect()
             if vm['State'] == 'running':

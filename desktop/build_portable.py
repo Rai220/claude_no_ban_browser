@@ -129,7 +129,7 @@ def publish(stage, data):
         raise
 
 
-def build(package, data, machine, pair=None, release=None, cancel=None):
+def build(package, data, machine, pair=None, release=None, cancel=None, progress=None):
     def check_cancelled():
         if cancel is not None and cancel.is_set():
             raise RuntimeError('Сборка Claude Desktop отменена.')
@@ -149,11 +149,13 @@ def build(package, data, machine, pair=None, release=None, cancel=None):
         if info != [arch, 'true']:
             raise ValueError(f'Для этого пакета нужен rootless Podman с архитектурой {arch}.')
         check_cancelled()
-        deps.build_base(podman, pair, BASE, stage / 'base', arch, cancel=cancel)
+        deps.build_base(podman, pair, BASE, stage / 'base', arch, cancel=cancel, progress=progress)
+        if progress:
+            progress('Сборка образа…', 0, None)
         for folder, tag in (('package', PACKAGE + version), ('session', DESKTOP + version)):
             check_cancelled()
             sp.run(podman + ['build', '--network=none', '--pull=never', '-t', tag, str(stage / folder)],
-                   check=True, stdout=sys.stderr)
+                   check=True, stdout=sys.stderr, stderr=sp.PIPE)
         check_cancelled()
         image = sp.check_output(podman + ['image', 'inspect', '--format', '{{.Id}}', DESKTOP + version]).strip()
         image = image.removeprefix(b'sha256:')

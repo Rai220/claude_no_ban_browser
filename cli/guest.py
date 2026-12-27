@@ -9,6 +9,7 @@ import re
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, '/opt')
 from check import PROXY, check_container, check_launch
@@ -32,15 +33,71 @@ def target():
     return result
 
 
-def fetch(url, dest, seconds=30):
+def content_length(headers):
+    # curl -D includes all redirects. Only the final complete 200 response
+    # describes the binary. Ignore ambiguous lengths and chunked responses.
+    response = headers.replace(b'\r\n', b'\n').split(b'\n\n')
+    if len(response) < 2 or response[-1]:
+        return None
+    lines = response[-2].split(b'\n')
+    if not re.match(rb'HTTP/[0-9.]+ 200(?: |$)', lines[0]):
+        return None
+    lengths = []
+    for line in lines[1:]:
+        key, _, value = line.partition(b':')
+        if key.lower() == b'transfer-encoding':
+            return None
+        if key.lower() == b'content-length':
+            lengths.append(value.strip())
+    if len(lengths) == 1 and re.fullmatch(rb'[0-9]{1,10}', lengths[0]):
+        size = int(lengths[0])
+        if 0 < size <= 1024 ** 3:
+            return size
+    return None
+
+
+def fetch_with_progress(args, dest, timeout):
+    # Read headers from this very GET, never send them to the host. The guest
+    # runs on Linux, where communicate() exposes partial bytes on a timeout.
+    previous = None
+    deadline = time.monotonic() + timeout
+    with sp.Popen(args, env={}, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
+        try:
+            while True:
+                try:
+                    headers, _ = proc.communicate(timeout=.2)
+                except sp.TimeoutExpired as exc:
+                    if time.monotonic() >= deadline:
+                        raise
+                    headers = exc.output or b''
+                else:
+                    if proc.returncode:
+                        raise sp.CalledProcessError(proc.returncode, args)
+                downloaded = dest.stat().st_size if dest.exists() else 0
+                total = content_length(headers)
+                current = (downloaded, total or 0)
+                if current != previous:
+                    print('MB-CLI', *current, flush=True)
+                    previous = current
+                if proc.returncode is not None:
+                    return
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def fetch(url, dest, seconds=30, progress=False):
     # Do not read curlrc, use ambient proxy settings or retry via direct egress.
     size_limit = 1024 * 1024 * 1024 if seconds >= 600 else 2 * 1024 * 1024
-    sp.run(['/usr/bin/curl', '-q', '--silent', '--show-error', '--fail', '--location',
-            '--proto', '=https', '--proto-redir', '=https', '--noproxy', '', '--proxy', PROXY,
-            '--header', 'Cache-Control: no-cache', '--max-filesize', str(size_limit),
-            '--max-time', str(seconds),
-            '--output', str(dest), url], check=True, timeout=seconds + 5,
-           env={}, stdin=sp.DEVNULL)
+    cmd = ['/usr/bin/curl', '-q', '--silent', '--show-error', '--fail', '--location',
+           '--proto', '=https', '--proto-redir', '=https', '--noproxy', '', '--proxy', PROXY,
+           '--header', 'Cache-Control: no-cache', '--max-filesize', str(size_limit),
+           '--max-time', str(seconds), '--output', str(dest)]
+    if progress:
+        fetch_with_progress(cmd + ['--suppress-connect-headers', '--dump-header', '-', url],
+                            dest, seconds + 5)
+    else:
+        sp.run(cmd + [url], check=True, timeout=seconds + 5, env={}, stdin=sp.DEVNULL)
 
 
 def verify_manifest(folder, release, arch):
@@ -117,7 +174,7 @@ def smoke(binary, release):
             raise ValueError('Новая версия не прошла проверку. Прежний выбор сохранён.')
 
 
-def install(release):
+def install(release, progress=False):
     release = version(release)
     arch = target()
     with tempfile.TemporaryDirectory(dir=DIST) as tmp:
@@ -134,7 +191,7 @@ def install(release):
                 raise ValueError('Локальная версия отличается от опубликованной.')
             smoke(current, release)
         else:
-            fetch(f'{REPO}/{release}/{arch}/claude', work / 'claude', 600)
+            fetch(f'{REPO}/{release}/{arch}/claude', work / 'claude', 600, progress)
             verify_binary(work / 'claude', checksum)
             (work / 'claude').chmod(0o500)
             smoke(work / 'claude', release)
@@ -151,7 +208,8 @@ def install(release):
         pin = Path(tmp) / 'next'
         pin.write_text(release + '\n', encoding='ascii')
         pin.replace(DIST / 'version')
-    print(f'Claude Code {release} ({arch}) проверен и выбран для текущего профиля.')
+    if not progress:
+        print(f'Claude Code {release} ({arch}) проверен и выбран для текущего профиля.')
 
 
 def main(args):
@@ -164,8 +222,8 @@ def main(args):
     if args == ['latest']:
         print(latest())
         return
-    if len(args) == 2 and args[0] == 'install':
-        install(args[1])
+    if len(args) >= 2 and args[0] == 'install' and args[2:] in ([], ['--progress']):
+        install(args[1], progress=bool(args[2:]))
         return
     if args[0] != 'run':
         raise ValueError('Неизвестный режим.')

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'desktop' / 'guest')]
@@ -312,6 +312,91 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual(prompt.call_count, int(tty))
                     self.assertEqual(holder.metadata.call_count, 2 if tty else 1)
                     create.assert_called_once()
+
+
+class ProgressTests(unittest.TestCase):
+    def test_total_uses_only_final_headers(self):
+        redirect = b'HTTP/1.1 302 Found\r\nContent-Length: 315\r\nLocation: https://example.invalid\r\n\r\n'
+        self.assertEqual(guest.content_length(redirect + b'HTTP/2 200\r\ncontent-length: 321\r\n\r\n'), 321)
+        for header in (b'', redirect, redirect + b'HTTP/2 200\r\nContent-Length: 5',
+                       b'HTTP/2 200\ncontent-length: 14\ntransfer-encoding: chunked\n\n',
+                       b'HTTP/2 200\ncontent-length: 11\ncontent-length: 12\n\n',
+                       b'HTTP/2 200\ncontent-length: 9999999999\n\n'):
+            self.assertIsNone(guest.content_length(header))
+
+    def test_guest_reports_file_bytes_for_the_same_https_get(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(guest.sp, 'Popen') as popen, \
+                patch('sys.stdout', io.StringIO()) as output:
+            proc = popen.return_value.__enter__.return_value
+            proc.returncode = None
+            dest = Path(tmp) / 'claude'
+            chunks = iter([2, 6, 9])
+            headers = b'HTTP/2 302\nLocation: https://private.invalid\n\nHTTP/2 200\ncontent-length: 9\n\n'
+
+            def receive(timeout):
+                size = next(chunks)
+                dest.write_bytes(b'x' * size)
+                if size < 9:
+                    raise subprocess.TimeoutExpired('fixture', timeout, output=headers)
+                proc.returncode = 0
+                return headers, None
+
+            proc.communicate.side_effect = receive
+            guest.fetch(guest.REPO + '/fixture', dest, 600, True)
+            popen.assert_called_once()
+            cmd = popen.call_args.args[0]
+            self.assertIn('--location', cmd)
+            self.assertEqual(cmd[cmd.index('--proxy') + 1], guest.PROXY)
+            self.assertEqual(cmd[cmd.index('--noproxy') + 1], '')
+            self.assertEqual(cmd[cmd.index('--proto-redir') + 1], '=https')
+            self.assertEqual(popen.call_args.kwargs['env'], {})
+            self.assertEqual(output.getvalue().splitlines(), ['MB-CLI 2 9', 'MB-CLI 6 9', 'MB-CLI 9 9'])
+
+    def test_installer_only_forwards_numeric_status(self):
+        s = session(['--install', '2.1.354'])
+        s.container, s.link, s.tunnel = Mock(), Mock(), Mock()
+        s.container.poll.return_value = None
+        s.online.set()
+        s.cid = '1' * 64
+        with patch.object(launch.sp, 'Popen') as popen:
+            proc = popen.return_value
+            proc.stdout = io.BytesIO(b'private log\nMB-CLI 10 0\nMB-CLI 1 2\nMB-CLI 12 secret\n'
+                                     b'MB-CLI 60 50\nMB-CLI 20 80\r\nMB-CLI 80 80\n')
+            proc.poll.return_value = proc.returncode = 0
+            progress = Mock()
+            self.assertEqual(s.execute(progress), 0)
+            self.assertEqual(popen.call_args.args[0][-3:], ['install', '2.1.354', '--progress'])
+            self.assertEqual(popen.call_args.kwargs['stderr'], subprocess.DEVNULL)
+            self.assertEqual(progress.call_args_list, [call('Claude Code 2.1.354', 10, None),
+                                                      call('Claude Code 2.1.354', 20, 80),
+                                                      call('Claude Code 2.1.354', 80, 80)])
+
+    def test_main_passes_progress_to_image_build_and_update(self):
+        holder, progress = Mock(), Mock()
+        holder.metadata.side_effect = [None, '2.10.0']
+        holder.execute.return_value = 0
+        with patch.object(launch, 'select_profile', return_value=pair()), \
+                patch.object(launch, 'machine', return_value=['podman']), \
+                patch.object(launch, 'image_id', return_value=None), \
+                patch.object(build, 'build', return_value='img') as build_image, \
+                patch.object(launch, 'Session', return_value=holder), patch('sys.stdout', io.StringIO()):
+            self.assertEqual(launch.main(['us', '--update'], progress=progress), 0)
+            build_image.assert_called_once_with(['podman'], pair(), progress=progress)
+            holder.execute.assert_called_once_with(progress)
+            self.assertEqual(holder.opts.mode, 'install')
+
+    def test_interactive_first_install_forwards_progress_only_to_installer(self):
+        start, install, interactive = Mock(), Mock(), Mock()
+        start.metadata.side_effect = [None, '2.10.0']
+        install.execute.return_value = 0
+        interactive.metadata.return_value = '2.10.0'
+        interactive.execute.return_value = 0
+        with patch.object(launch, 'Session', side_effect=[start, install, interactive]), \
+                patch.object(launch, 'interactive', return_value=True), patch.object(launch, 'confirm', return_value=True):
+            progress = Mock()
+            self.assertEqual(launch.run_session(launch.options(['us']), pair(), [], 'img', progress=progress), 0)
+            install.execute.assert_called_once_with(progress)
+            interactive.execute.assert_called_once_with()
 
 
 class GuestTests(unittest.TestCase):

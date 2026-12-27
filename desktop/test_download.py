@@ -39,6 +39,8 @@ def index(packages, start=-1, end=3):
 
 class Fixture(unittest.TestCase):
     def setUp(self):
+        d._tls_context.cache_clear()
+        self.addCleanup(d._tls_context.cache_clear)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
@@ -95,6 +97,38 @@ class Fixture(unittest.TestCase):
                             for _, kwargs in self.context.wrap_socket.call_args_list))
         self.assertIn('--disable-dirmngr', self.run_gpg.call_args.args[0])
         self.assertEqual(self.status.call_args.args[0][0], 'gpgv')
+
+    def test_download_reports_blocks_using_signed_size_even_without_content_length(self):
+        body = b'A' * (256 * 1024 + 19)
+        release = replace(self.release, size=len(body), sha256=hashlib.sha256(body).hexdigest())
+        response = self.reply(body)
+        response.__enter__.return_value.length = None
+        self.http.side_effect = [response]
+        progress = Mock()
+        d.fetch_desktop({}, release, self.dest, progress=progress)
+        label = 'Claude Desktop ' + VERSION
+        self.assertEqual(progress.call_args_list, [
+            call(label, 0, len(body)), call(label, 256 * 1024, len(body)), call(label, len(body), len(body))])
+        self.assertEqual(self.dest.read_bytes(), body)
+
+    def test_rootfs_progress_with_or_without_content_length(self):
+        url = 'https://deb.debian.org/debian/rootfs.tar.gz'
+        for declared in (len(BODY), None):
+            response = self.reply(BODY)
+            response.__enter__.return_value.length = declared
+            self.http.side_effect = [response]
+            progress = Mock()
+            d.download_file(self.tunnel, url, self.dest, sha256=DIGEST, progress=progress, label='rootfs')
+            self.assertEqual(progress.call_args_list,
+                             [call('rootfs', 0, declared), call('rootfs', len(BODY), declared)])
+
+    def test_failed_checksum_never_reports_completion(self):
+        self.sequence(b'!' + BODY[1:])
+        progress = Mock()
+        with self.assertRaises(ValueError):
+            d.fetch_desktop({}, self.release, self.dest, progress=progress)
+        progress.assert_called_once_with('Claude Desktop ' + VERSION, 0, len(BODY))
+        self.unchanged()
 
     def test_architecture_and_semantic_order(self):
         plus_other = self.packages.decode() + '\n' + entry('30.0.1', 'arm64')

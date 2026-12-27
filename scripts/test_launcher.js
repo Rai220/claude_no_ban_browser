@@ -28,7 +28,9 @@ function test(isMac) {
       this[prop] = e => { old?.(e); fn(e); };
     }
     setAttribute(name, value) { this[name] = String(value); }
-    replaceChildren() { this.value = ""; }
+    replaceChildren(...children) { this.value = ""; this.children = children; }
+    showModal() { this.open = true; }
+    close() { this.open = false; this.onclose?.(); }
     append(child) { if (this.tagName === "SELECT" && !this.value) this.value = child.value; }
     focus() { document.activeElement = this; }
     click() { if (!this.disabled) this.onclick({target: this}); }
@@ -190,6 +192,60 @@ function test(isMac) {
   for (const {cmd, keyText, ...rest} of sent) {
     if (keyText) assert.ok(cmd === "check" || cmd === "save");
     assert.ok(!JSON.stringify(rest).includes(marker), "key material outside the explicit input field");
+  }
+
+  ui.closeForm();
+  const setup = fs.readFileSync(path.join(__dirname, "../server/setup.sh"), "utf8").replace(/\r\n/g, "\n");
+  ui.serverScript(setup);
+  nodes.serverHelp.click();
+  assert.ok(nodes.guide.open && nodes.copySetup.disabled);
+  nodes.serverPublic.input(pasted);
+  assert.equal(nodes.serverPublic.value, "");
+  assert.equal(nodes.serverCommands.value, "");
+  const pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "A".repeat(43);
+  nodes.serverPublic.input(pub + " someone; echo UNTRUSTED");
+  assert.ok(nodes.serverCommands.value.includes(pub));
+  assert.ok(!nodes.serverCommands.value.includes("UNTRUSTED"));
+  nodes.serverPublic.input(pub + "\nextra");
+  assert.ok(nodes.copySetup.disabled);
+  const generation = action(nodes.generateKey, "generateKey");
+  assert.deepEqual(generation, {cmd:"generateKey"});
+  assert.ok(nodes.generateKey.disabled);
+  ui.keyGenerated({public_key:pub+" minibrowser", path:file}, null);
+  assert.equal(nodes.serverPublic.value, pub+" minibrowser");
+  assert.equal(nodes.copySetup.disabled, false);
+  const commands = nodes.serverCommands.value;
+  assert.ok(commands.includes(setup.trimEnd()) && !commands.includes(file));
+  assert.ok(!commands.includes("PRIVATE KEY") && !commands.includes(marker));
+  if (process.platform !== "win32") {
+    require("node:child_process").execFileSync("bash", ["-n"], {input:commands});
+  }
+  nodes.guideApply.click();
+  assert.equal(fKey.value, file);
+  assert.equal(nodes.fUser.value, "mb-tunnel");
+  assert.equal(nodes.fPort.value, "22");
+  assert.equal(nodes.fKind.value, "ssh");
+  fCancel.click();
+
+  if (!isMac) {
+    const current = ["ssh", "winget", "python", "wsl", "podman", "machine", "gpg"]
+      .map(id => ({id, ready:id==="winget"}));
+    ui.windowsTools(false);
+    action(nodes.windowsHelp, "checkWindows");
+    ui.windowsStatus(current, null);
+    assert.equal(nodes.windowsList.children.length, 7);
+    const beforePrompt = sent.length;
+    ctx.windowsConfirm("python");
+    assert.ok(nodes.windowsPrompt.textContent.includes("WinGet"));
+    nodes.windowsCancel.click();
+    nodes.windowsAccept.click();
+    assert.equal(sent.length,beforePrompt);
+    ctx.windowsConfirm("wsl");
+    assert.deepEqual(action(nodes.windowsAccept, "installWindows"),
+      {cmd:"installWindows",component:"wsl",confirmedDirect:true});
+    ui.windowsStatus(current,"Cancelled");
+    assert.equal(nodes.windowsMessage.textContent,"Cancelled");
+    nodes.windowsClose.click();
   }
 }
 

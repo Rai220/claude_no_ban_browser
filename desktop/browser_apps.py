@@ -13,6 +13,7 @@ import portable
 import transport
 import updates
 import download
+import diagnostics
 import app_terminal
 
 # cli/guest.py and desktop/guest/ share a name. Only expose the CLI directory
@@ -26,6 +27,52 @@ finally:
 
 ACTIONS = {'status', 'install-desktop', 'install-cli', 'open-desktop', 'open-cli'}
 PRESETS = {'US': 'us', 'AE': 'uae'}
+
+# Fixed tokens only. Display labels can include user data.
+STAGES = (
+    ('Проверяю локальное', 'podman-preflight'),
+    ('Устанавливаю Claude Code', 'cli-setup'),
+    ('Проверяю версию через SSH', 'desktop-metadata'),
+    ('Скачиваю Claude Desktop', 'desktop-download'),
+    ('Индекс Claude Desktop', 'desktop-index'),
+    ('Проверка версии', 'verify-release'),
+    ('Готовлю зависимости', 'dependencies'),
+    ('Базовая система Debian', 'debian-rootfs'),
+    ('Индекс Debian', 'debian-index'),
+    ('Подпись Debian', 'debian-release'),
+    ('Проверка индексов Debian', 'apt-verify'),
+    ('Пакеты Debian', 'debian-packages'),
+    ('Сборка образа', 'build'),
+    ('Собираю окружение Claude Code', 'cli-build'),
+    ('Проверяю установку Claude Code', 'cli-postcheck'),
+    ('Подключаюсь к туннелю', 'ssh-connect'),
+    ('Проверяю изоляцию', 'network-isolation'),
+    ('Проверяю HTTPS', 'ssh-https'),
+    ('Проверяю новую версию', 'desktop-smoke'),
+    ('Проверяю Podman', 'image-check'),
+    ('Запускаю Claude Desktop', 'desktop-start'),
+    ('Claude Code ', 'cli-download'),
+    ('Claude Desktop ', 'desktop-download'),
+)
+
+
+class Report:
+    def __init__(self):
+        self.previous = None
+
+    def line(self, message, downloaded=None, total=None):
+        stage = next((name for prefix, name in STAGES if message.startswith(prefix)), None)
+        if not stage:
+            return None
+        count = downloaded if type(downloaded) is int and downloaded >= 0 else 0
+        size = total if type(total) is int and total >= count and total > 0 else 0
+        step = count * 10 // size if size else count // (16 * 1024 * 1024)
+        mark = (stage, size, step)
+        if self.previous == mark:
+            return None
+        self.previous = mark
+        volume = f' bytes={count}/{size or "?"}' if size or count else ''
+        return 'stage=' + stage + volume
 
 
 def native_app():
@@ -53,7 +100,7 @@ def cli_installed(vm, pair):
                 '--userns=keep-id:uid=1000,gid=1000', '--user=1000:1000',
                 '--volume=' + dist + ':/opt/cli:ro', '--entrypoint=/usr/bin/python3', image,
                 '-IB', '-c', 'import sys; sys.path.insert(0,"/opt"); import guest; sys.exit(not guest.installed())']
-    return sp.run(cmd, timeout=30, stdin=sp.DEVNULL, stdout=sp.DEVNULL).returncode == 0
+    return sp.run(cmd, timeout=90, stdin=sp.DEVNULL, stdout=sp.DEVNULL).returncode == 0
 
 
 def desktop_paths(native):
@@ -67,6 +114,8 @@ def run(action, name, store_id, emit):
     if action not in ACTIONS or not store_id:
         raise RuntimeError('Неизвестная команда приложений.')
     pair = transport.load_pair(name, store_id)
+    on_download = runtime.DownloadProgress(
+        lambda label, current, total: emit(message=label, downloaded=current, total=total))
     preset = PRESETS.get(pair['country'])
     if action.endswith('-cli') and not preset:
         raise RuntimeError('Для Claude Code выберите профиль с проверкой страны US или AE.')
@@ -85,8 +134,13 @@ def run(action, name, store_id, emit):
         launch.build.PIN.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         with (launch.build.PIN.parent / 'install.lock').open('a+b') as lock:
             runtime.claim(lock)
-            if launch.main([preset, '--profile', name, '--update']) or not cli_installed(vm, pair):
-                raise RuntimeError('Не удалось установить Claude Code. Проверьте Podman и соединение SSH.')
+            code = launch.main([preset, '--profile', name, '--update'], progress=on_download)
+            if code:
+                emit(message='', diagnostic=f'cli_exit={int(code)}')
+                raise RuntimeError('Не удалось установить Claude Code. Откройте журнал установки.')
+            emit(message='Проверяю установку Claude Code…')
+            if not cli_installed(vm, pair):
+                raise RuntimeError('Установка завершена, но проверить Claude Code не удалось. Нажмите «Проверить снова».')
         emit(done=True, cli=True, message='Claude Code готов. Откройте терминал для входа.')
         return
     if action == 'open-cli':
@@ -120,7 +174,7 @@ def run(action, name, store_id, emit):
         try:
             # Opening uses the installed image. Updates require the separate Install action.
             installing = action == 'install-desktop'
-            if not session.prepare(None, mode='update' if installing else 'test'):
+            if not session.prepare(None, mode='update' if installing else 'test', progress=on_download):
                 raise RuntimeError('Нет готового образа Claude Desktop.')
             if installing:
                 emit(done=True, desktop=True, message='Claude Desktop готов к запуску.')
@@ -137,11 +191,14 @@ def main():
     pipe = os.fdopen(os.dup(1), 'w', encoding='utf-8', buffering=1)
     os.dup2(2, 1)
     finished = False
+    report = Report()
 
     def emit(*, done=False, **fields):
         nonlocal finished
         if finished:
             return
+        if not done and 'diagnostic' not in fields:
+            fields['diagnostic'] = report.line(fields.get('message', ''), fields.get('downloaded'), fields.get('total'))
         try:
             print(json.dumps(dict(done=done, **fields)), file=pipe, flush=True)
         except BrokenPipeError:
@@ -149,13 +206,20 @@ def main():
         finished = done
 
     try:
+        if sys.argv[1].startswith('install-'):
+            for line in diagnostics.environment():
+                emit(message='', diagnostic=line)
         run(*sys.argv[1:], emit=emit)
-    except BlockingIOError:
-        emit(done=True, error=True, message='Приложение или его установщик уже открыт. Завершите его и повторите.')
-    except RuntimeError as exc:
-        emit(done=True, error=True, message=str(exc)[:480])
-    except (OSError, ValueError, sp.SubprocessError):
-        emit(done=True, error=True, message='Проверьте доступность Podman, SSH и свободное место на диске.')
+    except Exception as exc:
+        for line in diagnostics.describe(exc):
+            emit(message='', diagnostic=line)
+        if isinstance(exc, BlockingIOError):
+            message = 'Приложение или его установщик уже открыт. Завершите его и повторите.'
+        elif isinstance(exc, RuntimeError):
+            message = str(exc)[:480]
+        else:
+            message = 'Не удалось завершить операцию. Откройте журнал установки.'
+        emit(done=True, error=True, message=message)
     finally:
         pipe.close()
 

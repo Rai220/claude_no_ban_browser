@@ -87,6 +87,7 @@ class BuildPortable(unittest.TestCase):
 
     def check_build(self, arch, release=None):
         self.calls.clear()
+        self.progress = Mock()
         self.arch = arch
         self.version = release.version if release else builder.VERSION
         self.digest = release.sha256 if release else builder.PINS[arch]
@@ -96,7 +97,9 @@ class BuildPortable(unittest.TestCase):
                 patch.object(builder.deps, 'build_base', side_effect=self.check_base), \
                 patch.object(sys, 'stdout', new_callable=io.StringIO) as stdout, \
                 patch.object(sys, 'stderr', new_callable=io.StringIO) as stderr:
-            builder.build(self.package, self.data, self.machine, self.pair, release, cancel=self.cancel)
+            builder.build(self.package, self.data, self.machine, self.pair, release,
+                          cancel=self.cancel, progress=self.progress)
+            self.progress.assert_called_once_with('Сборка образа…', 0, None)
             self.assertEqual(stdout.getvalue(), '')
             self.assertIn(self.version, stderr.getvalue())
         self.assertEqual(self.calls, ['base', 'package', 'session'])
@@ -106,16 +109,18 @@ class BuildPortable(unittest.TestCase):
             self.assertTrue((viewer / name).is_file())
         self.assertEqual(sorted(p.name for p in self.data.iterdir()), ['image-id', 'viewer'])
 
-    def check_base(self, podman, profile, tag, folder, arch, *, cancel):
+    def check_base(self, podman, profile, tag, folder, arch, *, cancel, progress):
         self.calls.append(folder.name)
         self.assertEqual(podman, self.machine.return_value)
         self.assertIs(profile, self.pair)
         self.assertEqual(tag, builder.BASE)
         self.assertEqual(arch, self.arch)
         self.assertIs(cancel, self.cancel)
+        self.assertIs(progress, self.progress)
         self.assertEqual([p.name for p in folder.iterdir()], ['Containerfile'])
 
-    def check_stage(self, args, check, stdout):
+    def check_stage(self, args, check, stdout, stderr):
+        self.assertEqual(stderr, builder.sp.PIPE)
         self.assertTrue(check)
         self.assertIs(stdout, sys.stderr)
         self.assertEqual(args[:4], self.machine.return_value + ['build'])

@@ -15,6 +15,8 @@ mod desktop;
 mod desktop_tunnel;
 #[cfg(windows)]
 mod win;
+#[cfg(windows)]
+mod windows_setup;
 mod flock;
 mod geoip;
 mod macos;
@@ -25,6 +27,7 @@ mod menu;
 mod passwords;
 mod profile;
 mod proxy;
+mod ssh_keygen;
 mod tunnel;
 mod vault;
 
@@ -201,6 +204,10 @@ fn main() {
     };
     if desktop_tunnel::handle(&raw[1..]) {
         return;
+    }
+    #[cfg(windows)]
+    if raw.len() == 2 && raw[1] == "--windows-setup" {
+        launcher::run();
     }
     // Режим ProxyCommand для ssh: соединение с сервером через заданный интерфейс.
     if raw.get(1).map(String::as_str) == Some("--ssh-transport") && raw.len() == 5 {

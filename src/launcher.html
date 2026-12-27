@@ -43,6 +43,40 @@
   #fKeyText { display:block; width:100%; resize:vertical; min-height:66px; font:13px/1.35 ui-monospace, monospace; }
   #fKeyText:not(:placeholder-shown) { -webkit-text-security:disc; }
   #keyHint { white-space:normal; margin-top:5px; line-height:1.35; }
+  header .row { flex-wrap:wrap; justify-content:flex-end; }
+  button.link { border:0; padding:3px 0; color:var(--acc); font-size:13px; }
+  .guide { width:min(642px,94vw); color:var(--fg); border:1px solid var(--line); padding:0; }
+  .guide::backdrop { background:rgba(0,0,0,.35); }
+  .guide .head, .guide .bottom { display:flex; justify-content:space-between; align-items:center;
+    position:sticky; background:var(--card); padding:13px 20px; gap:10px; z-index:1; }
+  .guide .head { top:0; border-bottom:1px solid var(--line); }
+  .guide .bottom { bottom:0; border-top:1px solid var(--line); }
+  .guide .bottom button { flex:none; }
+  .guide h2 { margin:0; }
+  .guide .steps { padding:0 20px; line-height:1.45; }
+  .guide section { padding:14px 0; }
+  .guide section + section { border-top:1px solid var(--line); }
+  .guide h3 { margin:0; font-size:14px; }
+  .guide p { margin:5px 0; font-size:13px; }
+  .guide code, .guide small { overflow-wrap:anywhere; }
+  .guide small { display:block; margin-top:6px; color:var(--mut); }
+  .guide textarea { display:block; width:100%; margin:8px 0; font:12px/1.5 ui-monospace, monospace; resize:vertical; }
+  .guide summary { color:var(--acc); cursor:pointer; font-size:13px; }
+  .guide .row { flex-wrap:wrap; align-items:center; }
+  #guideNotice { font-size:12px; overflow-wrap:anywhere; }
+  #windowsList { margin:8px 0; padding:0; }
+  .prereq { display:flex; align-items:center; justify-content:space-between; gap:10px;
+    border-top:1px solid var(--line); padding:9px 0; }
+  .prereq small { margin-top:1px; }
+  .prereq button { flex:none; }
+  .prereq .okc { font-size:13px; padding-right:10px; }
+  #windowsMessage { line-height:1.4; font-size:13px; }
+  #winConsent { flex:1; }
+  #winConsent .row { justify-content:flex-end; }
+  @media(max-width:640px) {
+    header { padding:16px; flex-wrap:wrap; gap:10px; }
+    header button { font-size:13px; padding:5px 7px; }
+  }
   input[readonly] { opacity:.6; }
   .footer { display:flex; justify-content:space-between; align-items:center; margin-top:16px; gap:10px; }
   #checkMsg { font-size:12.5px; margin-top:10px; min-height:1.2em; }
@@ -53,9 +87,84 @@
 <body>
 <header>
   <h1>Профили</h1>
-  <button class="pri" id="add">+ Новый профиль</button>
+  <div class="row">
+    <button id="windowsHelp" class="hidden">Настройка Windows</button>
+    <button id="serverHelp">Настроить сервер</button>
+    <button class="pri" id="add">+ Новый профиль</button>
+  </div>
 </header>
 <main id="list"></main>
+
+<dialog id="windowsGuide" class="dlg guide" aria-labelledby="windowsTitle">
+  <div class="head">
+    <h2 id="windowsTitle">Настройка Windows</h2>
+    <button id="windowsClose">Закрыть</button>
+  </div>
+  <div class="steps">
+    <p>Для SSH-профиля нужен OpenSSH Client. Остальные компоненты нужны для установки и запуска приложений.</p>
+    <p>Системные компоненты загружаются напрямую с вашего согласия. Claude и зависимости контейнеров скачиваются через SSH.</p>
+    <div id="windowsList"></div>
+    <p>После установки вернитесь в «Приложения» и нажмите «Проверить снова».</p>
+  </div>
+  <div class="bottom">
+    <span id="windowsMessage" role="status"></span>
+    <button id="windowsRefresh">Проверить снова</button>
+    <div id="winConsent" class="hidden">
+      <p id="windowsPrompt"></p>
+      <div class="row">
+        <button id="windowsCancel">Отмена</button>
+        <button id="windowsAccept" class="pri">Разрешить установку</button>
+      </div>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="guide" class="dlg guide" aria-labelledby="serverTitle">
+  <div class="head">
+    <h2 id="serverTitle">Настройка SSH-сервера</h2>
+    <button id="guideClose" aria-label="Закрыть инструкцию">Закрыть</button>
+  </div>
+  <div class="steps">
+    <section>
+      <h3>1. Создайте виртуальную машину</h3>
+      <p>Выберите США или ОАЭ и публичный IP в этой стране. Для начала достаточно Ubuntu 24.04 или Debian 12/13, 1 vCPU, 1 ГБ памяти и 10 ГБ диска.</p>
+      <p>Откройте входящий TCP 22 только со своего IP. Разрешите исходящие DNS и TCP 80/443. Откройте консоль провайдера или войдите как администратор. Оставьте этот сеанс открытым до проверки туннеля.</p>
+    </section>
+    <section id="keyStep">
+      <h3>2. Подготовьте отдельный ключ для туннеля</h3>
+      <p>Создайте пару Ed25519 или вставьте открытый ключ из файла .pub. На сервер передаётся только открытый ключ. Закрытый останется на этом компьютере без кодовой фразы.</p>
+      <div class="row">
+        <button id="generateKey" class="pri">Создать пару ключей</button>
+        <button id="copyPublic" disabled>Скопировать открытый ключ</button>
+      </div>
+      <small id="keyLocation"></small>
+      <textarea id="serverPublic" aria-label="Открытый ключ Ed25519" placeholder="ssh-ed25519 AAAA…" rows="2"
+        autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+    </section>
+    <section>
+      <h3>3. Выполните команды на новой виртуальной машине</h3>
+      <p>Вставьте весь блок в терминал сервера. В него уже включён открытый ключ. Скрипт подготовит OpenSSH и пользователя <code>mb-tunnel</code> без доступа к оболочке, разрешит туннель к портам 80/443 и перезагрузит настройки SSH.</p>
+      <div class="row">
+        <button id="copySetup" disabled>Скопировать команды</button>
+        <small>Нужны права root или sudo.</small>
+      </div>
+      <details id="commandsDetails">
+        <summary>Показать команды для проверки</summary>
+        <textarea id="serverCommands" rows="8" readonly spellcheck="false" aria-label="Команды для сервера"
+          placeholder="Сначала укажите открытый ключ"></textarea>
+      </details>
+    </section>
+    <section>
+      <h3>4. Проверьте подключение в minibrowser</h3>
+      <p>После сообщения <code>Ready</code> укажите IP сервера, порт 22 и пользователя <code>mb-tunnel</code>. Выберите страну выхода и закрытый ключ. Нажмите «Проверить подключение», сверьте страну и сохраните профиль.</p>
+      <small>Если сервер уже настроен, используйте его пользователя, порт и ключ. Повторно запускать скрипт не нужно.</small>
+    </section>
+  </div>
+  <div class="bottom">
+    <span id="guideNotice" role="status"></span>
+    <button id="guideApply" class="pri">К настройке профиля</button>
+  </div>
+</dialog>
 
 <div id="overlay" class="hidden">
   <div class="dlg">
@@ -89,6 +198,7 @@
         <textarea class="hidden" id="fKeyText" rows="3" wrap="off" aria-label="Закрытый ключ SSH" aria-describedby="keyHint"
           placeholder="Вставьте закрытый ключ целиком,&#10;включая строки BEGIN и END" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
         <div class="sub" id="keyHint"></div>
+        <button class="link" id="newKey">Создать пару ключей…</button>
       </div>
       <label class="ssh macOnly">В обход VPN</label>
       <div class="row ssh macOnly" style="align-items:center">
@@ -165,8 +275,7 @@ function redraw() {
     list.replaceChildren(el("div", { class: "empty" },
       el("strong", {}, "Нажмите «+ Новый профиль» и выберите SSH-сервер"),
       el("p", {}, "Если сервера ещё нет, создайте VM в США или ОАЭ с публичным IP, Debian 12 или Ubuntu 24.04, 1 vCPU, 1 ГБ памяти и 10 ГБ диска."),
-      el("p", {}, "Разрешите SSH по ключу с вашего IP на TCP 22. Настройка пользователя ",
-        el("code", {}, "mb-tunnel"), " описана в ", el("code", {}, "server/README.md"), "."),
+      el("p", {}, "Кнопка «Настроить сервер» откроет инструкцию и поможет создать ключи."),
       "Для браузера также подойдёт SOCKS5 или HTTP-прокси."));
   } else {
     list.replaceChildren(...profiles.map(card));
@@ -291,7 +400,199 @@ function setCheck(text, ok) {
   $("checkMsg").className = ok === true ? "okc" : ok === false ? "err" : "sub";
 }
 
+// Only component IDs go to the Windows helper. Commands and package names are fixed in Rust.
+const prerequisites = {
+  ssh: ["OpenSSH Client", "Для туннеля и создания ключей", "Служба обновления Windows", "Установить"],
+  winget: ["WinGet", "Установщик приложений Microsoft", "Microsoft Store", "Открыть Store"],
+  python: ["Python 3.9+", "Для запуска клиентов. Устанавливается Python 3.12 с py.", "WinGet · Python.Python.3.12", "Установить"],
+  wsl: ["WSL 2", "Linux для контейнеров. Нужна виртуализация.", "Microsoft · WSL без дистрибутива", "Установить"],
+  podman: ["Podman CLI", "Достаточно консольной версии", "WinGet · Podman.CLI", "Установить"],
+  machine: ["Машина Podman", "Локальная podman-machine-default без прав root", "Podman · образ виртуальной машины", "Создать"],
+  gpg: ["GnuPG", "Проверка подписи Claude Desktop", "WinGet · GnuPG.Gpg4win", "Установить"],
+};
+let windowsReady = {}, windowsBusy = false, installing = "", pending = "";
+function windowsNote(text, error = false) {
+  $("windowsMessage").textContent = text;
+  $("windowsMessage").className = error ? "err" : "mut";
+}
+function windowsDraw() {
+  const rows = [];
+  for (const [id, [name, detail, source, action]] of Object.entries(prerequisites)) {
+    const ready = windowsReady[id];
+    const needs = id === "machine" ? ["podman", "wsl"] : source.startsWith("WinGet") ? ["winget"] : [];
+    const missing = needs.filter(n => !windowsReady[n]);
+    const reason = !ready && missing.length ? "Сначала установите " + missing.map(n => prerequisites[n][0]).join(" и ") : detail;
+    const active = installing === id;
+    const button = ready ? el("strong", {class:"okc"}, "Готово")
+       : el("button", { disabled: windowsBusy || !!pending || !!missing.length,
+           id: "component-" + id, onclick: () => windowsConfirm(id) }, active ? "Установка…" : action);
+    rows.push(el("div", {class:"prereq"}, el("div", {}, el("strong", {}, name), el("small", {}, reason)), button));
+  }
+  $("windowsList").replaceChildren(...rows);
+  $("windowsRefresh").disabled = windowsBusy;
+  $("windowsRefresh").classList.toggle("hidden", !!pending);
+  $("windowsMessage").classList.toggle("hidden", !!pending);
+  $("winConsent").classList.toggle("hidden", !pending);
+}
+function windowsConfirm(id) {
+  if (windowsBusy || pending || windowsReady[id]) return;
+  const [name, , source] = prerequisites[id];
+  pending = id;
+  const restart = ["wsl", "ssh"].includes(id) ? " Потребуются права администратора. Возможна перезагрузка." :
+    id === "winget" ? " Завершите установку в Microsoft Store." : " Windows может попросить права администратора.";
+  $("windowsPrompt").textContent = name + " · " + source + ". Разрешить прямую загрузку вне SSH?" + restart;
+  windowsDraw();
+  $("windowsCancel").focus();
+}
+function windowsCheck() {
+  if (windowsBusy || pending) return;
+  windowsBusy = true;
+  windowsNote("Проверяю компоненты на этом компьютере…");
+  windowsDraw();
+  send({cmd:"checkWindows"});
+}
+$("windowsHelp").onclick = () => {
+  $("windowsGuide").showModal();
+  windowsCheck();
+};
+$("windowsGuide").onclose = () => { pending = ""; windowsDraw(); };
+$("windowsClose").onclick = () => $("windowsGuide").close();
+$("windowsRefresh").onclick = windowsCheck;
+$("windowsCancel").onclick = () => { pending = ""; windowsDraw(); };
+$("windowsAccept").onclick = () => {
+  if (!pending || windowsBusy || !$("windowsGuide").open) return;
+  installing = pending;
+  pending = "";
+  windowsBusy = true;
+  windowsNote("Следуйте указаниям установщика Windows.");
+  windowsDraw();
+  send({cmd:"installWindows", component:installing, confirmedDirect:true});
+};
+
+// The server console receives only an Ed25519 public key. Never interpolate
+// free-form comments or an SSH profile (which may include user-supplied data).
+let setupScript = "", keyPair = null, generating = false;
+function publicPart(text) {
+  const m = text.trim().match(/^ssh-ed25519[ \t]+(AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43})(?:[ \t]+[^\r\n]*)?$/);
+  return m ? "ssh-ed25519 " + m[1] + " minibrowser" : "";
+}
+function setupCommands(key) {
+  const pub = publicPart(key);
+  if (!pub || !setupScript) return "";
+  return [
+    "(", "set -eu", "umask 077", 'work=$(mktemp -d)',
+    "trap 'rm -f \"$work/tunnel.pub\" \"$work/setup.sh\"; rmdir \"$work\"' EXIT",
+    "printf '%s\\n' '" + pub + "' > \"$work/tunnel.pub\"",
+    "cat > \"$work/setup.sh\" <<'MINIBROWSER_SETUP'",
+    setupScript.trimEnd(), "MINIBROWSER_SETUP",
+    'if [ "$(id -u)" = 0 ]; then',
+    '  bash "$work/setup.sh" --bootstrap "$work/tunnel.pub"',
+    'else', '  sudo bash "$work/setup.sh" --bootstrap "$work/tunnel.pub"', 'fi', ")"
+  ].join("\n");
+}
+function guideNotice(text, error = false) {
+  $("guideNotice").className = error ? "err" : "mut";
+  $("guideNotice").textContent = text;
+}
+function updateGuide() {
+  const pub = publicPart($("serverPublic").value);
+  const selected = keyPair && pub === keyPair.public_key;
+  $("keyLocation").textContent = selected ? "Закрытый ключ на компьютере — " + keyPair.path : "";
+  $("serverCommands").value = setupCommands(pub);
+  $("copySetup").disabled = !$("serverCommands").value || generating;
+  $("copyPublic").disabled = !pub || generating;
+  $("generateKey").disabled = generating;
+  $("generateKey").textContent = generating ? "Создаю ключи…" : keyPair ? "Создать ещё одну пару" : "Создать пару ключей";
+  $("serverPublic").readOnly = generating;
+  $("guideApply").disabled = generating;
+  $("guideApply").textContent = selected ? "Подставить ключ в профиль" : "К настройке профиля";
+}
+function openGuide(toKey = false) {
+  const guide = $("guide");
+  guideNotice("");
+  updateGuide();
+  guide.showModal();
+  guide.scrollTop = toKey ? $("keyStep").offsetTop - 65 : 0;
+  if (toKey) $("generateKey").focus();
+}
+async function copyGuide(id, text) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    if (id === "serverCommands") $("commandsDetails").open = true;
+    $(id).focus();
+    $(id).select();
+    try {
+      if (!document.execCommand("copy")) throw Error();
+    } catch {
+      guideNotice("Текст выделен. Скопируйте его сочетанием клавиш.", true);
+      return;
+    }
+  }
+  guideNotice(id === "serverCommands" ? "Команды скопированы. Выполните их на сервере." : "Открытый ключ скопирован.");
+}
+$("serverHelp").onclick = () => openGuide();
+$("newKey").onclick = () => openGuide(true);
+$("guideClose").onclick = () => $("guide").close();
+$("generateKey").onclick = () => {
+  if (generating) return;
+  generating = true;
+  guideNotice("");
+  updateGuide();
+  send({cmd:"generateKey"});
+};
+$("serverPublic").addEventListener("input", () => {
+  const text = $("serverPublic").value;
+  if (text.includes("PRIVATE KEY")) $("serverPublic").value = "";
+  const invalid = !!text.trim() && !publicPart(text);
+  guideNotice(invalid ? "Нужна одна строка ssh-ed25519 из файла .pub." : "", invalid);
+  updateGuide();
+});
+$("copyPublic").onclick = () => copyGuide("serverPublic", publicPart($("serverPublic").value));
+$("copySetup").onclick = () => copyGuide("serverCommands", $("serverCommands").value);
+$("guideApply").onclick = () => {
+  if (generating) return;
+  const selected = keyPair && publicPart($("serverPublic").value) === keyPair.public_key;
+  $("guide").close();
+  if (!form) openForm("create", null);
+  if (!$("fUser").value && form.mode === "create") $("fUser").value = "mb-tunnel";
+  if (!$("fPort").value && form.mode === "create") $("fPort").value = "22";
+  if (selected) {
+    setKeyMode(false);
+    ui.keyChosen(pickerToken, keyPair.path);
+  } else scheduleResolve();
+  ($("fName").value ? $("fHost") : $("fName")).focus();
+};
+
 window.ui = {
+  windowsTools(open) {
+    $("windowsHelp").classList.remove("hidden");
+    if (open) $("windowsHelp").click();
+  },
+  windowsStatus(items, error) {
+    windowsReady = Object.fromEntries(items.map(i => [i.id, i.ready]));
+    const all = Object.keys(prerequisites).every(k => windowsReady[k]);
+    const hint = installing === "winget" ? "После установки в Store нажмите «Проверить снова»."
+      : installing === "wsl" ? "Перезагрузите Windows, если система запросила перезагрузку."
+      : installing && !windowsReady[installing] ? "Компонент пока не найден. Перезапустите браузер и проверьте снова."
+      : all ? "Все компоненты готовы." : "Выберите недостающие компоненты.";
+    windowsBusy = false;
+    installing = "";
+    windowsNote(error || hint, !!error);
+    windowsDraw();
+  },
+  serverScript(text) { setupScript = text; updateGuide(); },
+  keyGenerated(pair, error) {
+    if (!generating) return;
+    generating = false;
+    if (pair?.path && pair.public_key && publicPart(pair.public_key) === pair.public_key) {
+      keyPair = pair;
+      $("serverPublic").value = pair.public_key;
+      guideNotice("Пара готова. На сервер отправляйте только открытый ключ.");
+    } else guideNotice(error || "Не удалось проверить пару ключей.", true);
+    updateGuide();
+  },
   setPresets(p) { PRESETS = p; },
   render(list) {
     const j = JSON.stringify(list);
@@ -386,7 +687,7 @@ function submitForm(cmd) {
 $("fSave").onclick = () => submitForm("save");
 $("fCheck").onclick = () => submitForm("check");
 document.addEventListener("keydown", (e) => {
-  if (!form || e.isComposing) return;
+  if ($("guide").open || $("windowsGuide").open || !form || e.isComposing) return;
   if (e.key === "Escape") ui.closeForm();
   if (e.key === "Enter" && e.target?.tagName === "INPUT") {
     e.preventDefault();

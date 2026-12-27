@@ -1,5 +1,5 @@
 """Build a Debian dependency layer entirely offline after fetching over profile SSH."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import hashlib
 import json
@@ -70,49 +70,88 @@ def package_paths(output):
     return found
 
 
-def hashes(cache, paths):
+def hashes(cache, paths, *, sizes=None):
     # --print-uris may show MD5. Instead use SHA-256 from the exact index
     # that passed apt verification, and apt verifies packages again on install.
     result = {}
     for index in cache.glob('*/dists/*/main/*/Packages.xz'):
         prefix = index.relative_to(cache).parts[0] + '/'
         with lzma.open(index, 'rt', encoding='utf-8', errors='replace') as stream:
-            name = checksum = None
+            name = checksum = size = None
             for line in stream:
                 if line.startswith('Filename: '):
                     name = prefix + line[10:].strip()
                 elif line.startswith('SHA256: '):
                     checksum = line[8:].strip()
+                elif line.startswith('Size: '):
+                    value = line[6:].strip()
+                    size = int(value) if re.fullmatch('[1-9][0-9]{0,15}', value) else None
                 elif line == '\n':
                     if name in paths and checksum and re.fullmatch('[a-f0-9]{64}', checksum):
                         result[name] = checksum
-                    name = checksum = None
+                        if sizes is not None:
+                            sizes[name] = size
+                    name = checksum = size = None
     if result.keys() != paths:
         raise RuntimeError('Не все пакеты найдены в проверенных индексах Debian.')
     return result
 
 
-def _fetch(tunnel, url, local, checksum=None):
+def _fetch(tunnel, url, local, checksum=None, *, size=None, progress=None, label='Загрузка…'):
     from download import download_file
     local.parent.mkdir(exist_ok=True, parents=True)
     for attempt in range(3):
         if tunnel.quit.is_set():
             raise RuntimeError("Загрузка отменена.")
         try:
-            download_file(tunnel, url, local, sha256=checksum)
+            download_file(tunnel, url, local, sha256=checksum, size=size, progress=progress, label=label)
             local.chmod(0o644)
             return
         except (RuntimeError, OSError):
             if attempt == 2 or not tunnel.online.is_set():
                 raise
+            if progress:
+                progress(label, 0, size)
+
+
+def _fetch_packages(tunnel, final, checks, sizes, progress):
+    # Use the signed compressed package sizes, never Installed-Size. One unknown
+    # size makes the entire batch indeterminate, while bytes remain observable.
+    total = sum(sizes[path] for path in checks) if all(sizes.get(path) for path in checks) else None
+    offsets = {}
+    lock = threading.Lock()
+
+    def report(path, downloaded, _size):
+        # Absolute offsets allow retries to replace earlier partial downloads.
+        # Serialize notifications so two workers cannot publish stale counts.
+        with lock:
+            if offsets.get(path, 0) == downloaded:
+                return
+            offsets[path] = downloaded
+            progress('Пакеты Debian', sum(offsets.values()), total)
+
+    def fetch_one(path):
+        _fetch(tunnel, MIRROR + path, final/path, checks[path], size=sizes.get(path),
+               progress=report if progress else None, label=path)
+
+    if progress:
+        progress('Пакеты Debian', 0, total)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pending = [pool.submit(fetch_one, path) for path in sorted(checks)]
+        try:
+            for job in as_completed(pending):
+                job.result()
+        finally:
+            for job in pending:
+                job.cancel()
 
 
 def _offline(vm, tag, root):
     sp.run(vm + ['build', '--pull=never', '--network=none', '-t', tag, str(root)],
-           check=True, stdout=sys.stderr)
+           check=True, stdout=sys.stderr, stderr=sp.PIPE)
 
 
-def build_base(vm, profile, tag, context, arch=None, *, cancel=None):
+def build_base(vm, profile, tag, context, arch=None, *, cancel=None, progress=None):
     """Reuse only a verified dependency recipe, otherwise require a live SSH lease."""
     arch = arch or architecture(vm)
     rev, digest = ROOTS[arch]
@@ -137,22 +176,26 @@ def build_base(vm, profile, tag, context, arch=None, *, cancel=None):
             final.mkdir()
             (plan/'Containerfile').write_text(PLAN, encoding='utf8')
             url = f'https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/{rev}/trixie/slim/oci/blobs/rootfs.tar.gz'
-            _fetch(tunnel, url, plan/'rootfs.tar.gz', digest)
+            _fetch(tunnel, url, plan/'rootfs.tar.gz', digest, progress=progress, label='Базовая система Debian')
             repo = plan/'repo'
             for suite in SUITES:
                 for file in ('InRelease', f'main/binary-{arch}/Packages.xz'):
                     path = suite + '/' + file
-                    _fetch(tunnel, MIRROR + path, repo/path)
+                    title = 'Индекс Debian' if file.endswith('.xz') else 'Подпись Debian'
+                    _fetch(tunnel, MIRROR + path, repo/path, progress=progress,
+                           label=title + ' · ' + suite.split('/')[-1])
+            if progress:
+                progress('Проверка индексов Debian…', 0, None)
             _offline(vm, plan_tag, plan)
             cmd = vm + ['run', '--rm', '--network=none', '--pull=never', plan_tag,
                         'apt-get', '--print-uris', '--no-install-recommends', '-y', 'install', *packages]
-            paths = package_paths(sp.check_output(cmd, timeout=120).decode())
-            checks = hashes(repo, paths)
+            paths = package_paths(sp.check_output(cmd, timeout=120, stderr=sp.PIPE).decode())
+            sizes = {}
+            checks = hashes(repo, paths, sizes=sizes)
             print(f'Загрузка пакетов Debian через SSH: {len(paths)}', file=sys.stderr, flush=True)
-            def fetch_one(path):
-                _fetch(tunnel, MIRROR + path, final/path, checks[path])
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                list(pool.map(fetch_one, sorted(paths)))
+            _fetch_packages(tunnel, final, checks, sizes, progress)
+            if progress:
+                progress('Сборка образа…', 0, None)
             for directory in final.rglob('*'):
                 if directory.is_dir():
                     directory.chmod(0o755)

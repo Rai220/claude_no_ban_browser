@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import browser_apps as apps
@@ -55,7 +55,7 @@ class BrowserActions(unittest.TestCase):
     def test_cli_uses_exact_profile_and_region(self):
         self.cli.return_value = True
         self.act('install-cli')
-        self.install.assert_called_once_with(['uae', '--profile', 'Demo', '--update'])
+        self.install.assert_called_once_with(['uae', '--profile', 'Demo', '--update'], progress=ANY)
         self.profile.assert_called_once_with('Demo', PAIR['store_id'])
         self.open_cli.assert_not_called()
         self.act('open-cli')
@@ -79,7 +79,7 @@ class BrowserActions(unittest.TestCase):
             session = cls.return_value
             session.name = 'app'
             self.act('install-desktop')
-            session.prepare.assert_called_once_with(None, mode='update')
+            session.prepare.assert_called_once_with(None, mode='update', progress=ANY)
             session.start.assert_not_called()
             self.assertTrue(self.output.call_args.kwargs['desktop'])
             self.act('open-desktop')
@@ -91,6 +91,35 @@ class BrowserActions(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.act('install-cli')
         self.assertFalse(any(c.kwargs.get('done') for c in self.output.call_args_list))
+
+    def test_download_and_postcheck_are_separate(self):
+        def stream(args, progress):
+            progress('Claude Code 2.1.1', 1, 2)
+            progress('Claude Code 2.1.1', 2, 2)
+            return 0
+        self.install.side_effect = stream
+        with self.assertRaisesRegex(RuntimeError, 'проверить Claude Code'):
+            self.act('install-cli')
+        events = [c.kwargs for c in self.output.call_args_list]
+        self.assertEqual([(e['downloaded'], e['total']) for e in events if 'downloaded' in e], [(1, 2), (2, 2)])
+        self.assertTrue(events[-1]['message'].startswith('Проверяю установку'))
+
+    def test_report_excludes_display_strings_and_samples_bytes(self):
+        report = apps.Report()
+        self.assertEqual(report.line('Проверяю версию через SSH · private-profile'), 'stage=desktop-metadata')
+        self.assertIsNone(report.line('file:///secret/path/123'))
+        self.assertEqual(report.line('Claude Code private', 12, 100), 'stage=cli-download bytes=12/100')
+        self.assertIsNone(report.line('Claude Code private', 16, 100))
+        self.assertEqual(report.line('Claude Code private', 100, 100), 'stage=cli-download bytes=100/100')
+
+    def test_progress_is_throttled_but_completion_and_stage_are_immediate(self):
+        calls = []
+        report = apps.runtime.DownloadProgress(lambda *event: calls.append(event))
+        with patch.object(apps.runtime.time, 'monotonic', return_value=1.0):
+            for count in range(101):
+                report('test', count, 100)
+            report('checking', 0, None)
+        self.assertEqual(calls, [('test', 0, 100), ('test', 100, 100), ('checking', 0, None)])
 
 
 if __name__ == '__main__':

@@ -69,7 +69,7 @@ fn random<const N: usize>() -> Result<[u8; N], String> {
 }
 
 /// Создаёт файл с правами 0600 (на Unix) и записывает в него данные атомарно.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()));
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
@@ -304,12 +304,12 @@ impl PastedKey {
 }
 
 #[cfg(not(windows))]
-fn keygen() -> Command {
+pub(crate) fn keygen() -> Command {
     Command::new("/usr/bin/ssh-keygen")
 }
 
 #[cfg(windows)]
-fn keygen() -> Command {
+pub(crate) fn keygen() -> Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(crate::win::ssh_path().with_file_name("ssh-keygen.exe"));
     cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);

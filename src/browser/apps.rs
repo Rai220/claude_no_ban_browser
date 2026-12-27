@@ -3,6 +3,7 @@ use super::{App, NetState, Profile, UserEvent, js, json};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -10,17 +11,42 @@ pub(super) struct State {
     desktop: bool,
     cli: bool,
     message: String,
+    downloaded: Option<u64>,
+    total: Option<u64>,
     error: bool,
+    started: Option<Instant>,
+    operation: &'static str,
+    log: Vec<String>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Update {
     done: bool,
     message: String,
+    downloaded: Option<u64>,
+    total: Option<u64>,
+    diagnostic: Option<String>,
     #[serde(default)]
     error: bool,
     desktop: Option<bool>,
     cli: Option<bool>,
+}
+
+impl State {
+    fn begin(&mut self, task: &'static str) {
+        self.started = Some(Instant::now());
+        self.operation = task;
+        if task != "status" || self.log.is_empty() {
+            self.log = vec![format!("minibrowser {} | {} {} | {} | SSH",
+                env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, task)];
+        }
+    }
+
+    fn record(&mut self, entry: &str) {
+        let Some(start) = self.started else { return };
+        if self.log.len() >= 120 { self.log.remove(1); }
+        self.log.push(format!("+{:.1}s  {entry}", start.elapsed().as_secs_f32()));
+    }
 }
 
 fn action(cmd: &str, target: &str) -> Option<(&'static str, &'static str)> {
@@ -43,6 +69,8 @@ impl App {
             "ssh": self.profile.proxy.is_ssh(),
             "ready": self.net == NetState::Ok && self.profile.proxy.is_ssh(),
             "busy": s.busy, "error": s.error, "message": s.message,
+            "downloaded": s.downloaded, "total": s.total,
+            "log": s.log.join("\n"),
             "desktop": s.desktop, "cli": s.cli,
         });
         self.ui(format!("ui.apps({})", js(info)));
@@ -55,6 +83,9 @@ impl App {
             return;
         }
         self.apps.busy = busy;
+        self.apps.begin(task);
+        self.apps.downloaded = None;
+        self.apps.total = None;
         self.apps.message.clear();
         self.apps.error = false;
         self.apps_status();
@@ -63,14 +94,35 @@ impl App {
         std::thread::spawn(move || {
             let send = |status| { let _ = events.send_event(UserEvent::Apps(status)); };
             if let Err(message) = run(&profile, task, &send) {
-                send(Update { done: true, error: true, message, desktop: None, cli: None });
+                send(Update { done: true, error: true, message, desktop: None, cli: None,
+                              downloaded: None, total: None, diagnostic: Some("launcher=helper_unavailable".into()) });
             }
         });
     }
 
     pub(super) fn app_update(&mut self, update: Update) {
+        // Only the dedicated diagnostic channel is copyable. UI text can contain profile data.
+        if let Some(line) = &update.diagnostic {
+            self.apps.record(line);
+            if update.message.is_empty() && !update.done {
+                self.apps_status();
+                return;
+            }
+        }
+        self.apps.downloaded = update.downloaded;
+        self.apps.total = update.total;
         if update.done {
+            if update.error || self.apps.operation != "status" {
+                self.apps.record(if update.error { "result=failed" } else { "result=ok" });
+                if self.profile.check_storage().is_ok() {
+                    let path = self.profile.dir().join("installer.log");
+                    let _ = crate::vault::write_private(&path, self.apps.log.join("\n").as_bytes());
+                }
+            }
+            self.apps.started = None;
             self.apps.busy = "";
+            self.apps.downloaded = None;
+            self.apps.total = None;
         }
         if let Some(value) = update.desktop { self.apps.desktop = value; }
         if let Some(value) = update.cli { self.apps.cli = value; }
@@ -80,22 +132,30 @@ impl App {
     }
 }
 
-fn interpreter() -> Command {
+fn interpreter() -> Option<Command> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("py.exe");
-        cmd.arg("-3").creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        cmd
+        crate::windows_setup::python_command().map(|mut cmd| {
+            if let Some(podman) = crate::windows_setup::podman()
+                && let Some(dir) = podman.parent()
+            {
+                let old = std::env::var_os("PATH").unwrap_or_default();
+                let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&old));
+                if let Ok(path) = std::env::join_paths(dirs) {
+                    cmd.env("PATH", path);
+                }
+            }
+            cmd
+        })
     }
     #[cfg(target_os = "macos")]
     {
         let mut cmd = Command::new("/usr/bin/python3");
         cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-        cmd
+        Some(cmd)
     }
     #[cfg(target_os = "linux")]
-    Command::new("python3")
+    Some(Command::new("python3"))
 }
 
 fn run(profile: &Profile, task: &str, send: &impl Fn(Update)) -> Result<(), String> {
@@ -105,7 +165,7 @@ fn run(profile: &Profile, task: &str, send: &impl Fn(Update)) -> Result<(), Stri
     let exe = std::env::current_exe().map_err(|_| "Не найден minibrowser.")?;
     let root = crate::apps_assets::extract()?;
     let data = root.parent().ok_or("Не найден каталог данных.")?;
-    let mut cmd = interpreter();
+    let mut cmd = interpreter().ok_or("Откройте «Настройка Windows» и установите Python с командой py -3.")?;
     cmd.current_dir(&root)
         .args(["-IB", "desktop/browser_apps.py", task, &profile.name, &profile.store_id])
         .env_remove(crate::ENV_IDENTITY)

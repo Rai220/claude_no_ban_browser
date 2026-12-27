@@ -22,6 +22,7 @@ function test(isMac) {
     }
     addEventListener(event, fn) { this["on" + event] = fn; }
     setAttribute(name, value) { this[name] = String(value); }
+    removeAttribute(name) { delete this[name]; }
     focus() { document.activeElement = this; }
     blur() { document.activeElement = null; }
     scrollIntoView() {}
@@ -58,6 +59,12 @@ function test(isMac) {
       desktop: false, cli: false, message: "", error: false, ...changes});
   }
   expect({cmd: "ready"});
+  assert.ok(nodes.appsWindows.hidden);
+  if (!isMac) {
+    ui.windowsTools();
+    click("appsWindows");
+    expect({cmd:"windowsSetup"});
+  }
   status();
   assert.ok(nodes.appsPanel.hidden);
   click("btnApps");
@@ -80,7 +87,16 @@ function test(isMac) {
   click("appsAccept");
   click("appsAccept");
   expect({cmd: "appInstall", app: "desktop"});
+  status({busy: "desktop", downloaded: 25*1048576, total: 100*1048576});
+  assert.equal(nodes.appsProgress.value, 25);
+  assert.equal(nodes.appsBadge.textContent, "25%");
+  assert.match(nodes.appsBytes.textContent, /25% · 25 из 100 МиБ/);
+  status({busy: "desktop", downloaded: 16777216, total: null});
+  assert.equal(nodes.appsProgress.value, undefined);
+  assert.equal(nodes.appsBadge.textContent, "");
+  assert.match(nodes.appsBytes.textContent, /16 МиБ/);
   status({busy: "desktop", message: "Проверка подписи"});
+  assert.equal(nodes.appsBytes.textContent, "");
   assert.ok(!nodes.appsProgress.hidden && nodes.cliInstall.disabled && nodes.appsRefresh.disabled);
   assert.equal(nodes.appsMessage.textContent, "Проверка подписи");
   escape();
@@ -97,14 +113,19 @@ function test(isMac) {
   assert.equal(nodes.appsAccept.textContent, "Обновить через SSH");
   click("appsAccept");
   expect({cmd: "appInstall", app: "cli"});
+  status({busy: "cli", downloaded: 100, total: 100});
+  assert.equal(nodes.appsProgress.value, 100);
   status({cli: true});
+  assert.equal(nodes.appsBadge.textContent, "");
   assert.ok(!nodes.cliOpen.hidden && !nodes.cliOpen.disabled);
   click("cliOpen");
   expect({cmd: "appOpen", app: "cli"});
 
   // Native error messages are rendered as text. Only fixed commands cross back.
   const error = "<test>Нет Python</test>";
-  status({ready: false, error: true, message: error});
+  status({ready: false, error: true, message: error, log:"minibrowser\ncategory=timeout"});
+  assert.equal(nodes.appsLog.value, "minibrowser\ncategory=timeout");
+  assert.ok(!nodes.appsReport.hidden && !nodes.appsLog.value.includes(error));
   assert.equal(nodes.appsMessage.textContent, error);
   assert.ok(nodes.cliInstall.disabled && nodes.desktopInstall.disabled);
   click("appsRefresh");

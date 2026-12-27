@@ -51,16 +51,16 @@ def resolve(vm, folder, bundled):
     return None, '', minimum, []
 
 
-def install(vm, pair, folder, release, previous, smoke, cancel, say):
+def install(vm, pair, folder, release, previous, smoke, cancel, say, *, progress=None):
     name = secrets.token_hex(16)
     with tempfile.TemporaryDirectory(prefix='stage-', dir=folder) as tmp:
         stage = Path(tmp)
         root = stage / 'candidate'
         say('STATUS Скачиваю Claude Desktop ' + release.version + ' через SSH…')
         package = stage / 'claude.deb'
-        download.fetch_desktop(pair, release, package, cancel=cancel)
+        download.fetch_desktop(pair, release, package, cancel=cancel, progress=progress)
         say('STATUS Готовлю зависимости через SSH и собираю образ без сети…')
-        build_portable.build(package, root, lambda: vm, pair, release, cancel=cancel)
+        build_portable.build(package, root, lambda: vm, pair, release, cancel=cancel, progress=progress)
         if not installed(vm, root) or cancel.is_set():
             raise RuntimeError('Сборка не завершена.')
         say('STATUS Проверяю новую версию во временном профиле…')
@@ -76,7 +76,7 @@ def install(vm, pair, folder, release, previous, smoke, cancel, say):
     return folder / name
 
 
-def prepare(pair, data, bundled, offer, smoke, cancel, say, *, mode='launch'):
+def prepare(pair, data, bundled, offer, smoke, cancel, say, *, mode='launch', progress=None):
     folder = data / 'releases'
     if folder.is_symlink():
         raise RuntimeError('Проверьте каталог версий Claude Desktop.')
@@ -94,7 +94,8 @@ def prepare(pair, data, bundled, offer, smoke, cancel, say, *, mode='launch'):
             return root
         say('STATUS Проверяю версию через SSH · ' + pair['profile'] + '…')
         try:
-            release = download.latest_desktop(pair, deps.architecture(vm), minimum=minimum, cancel=cancel)
+            release = download.latest_desktop(pair, deps.architecture(vm), minimum=minimum,
+                                               cancel=cancel, progress=progress)
             if cancel.is_set():
                 return None
             if mode in ('check', 'update'):
@@ -107,7 +108,7 @@ def prepare(pair, data, bundled, offer, smoke, cancel, say, *, mode='launch'):
                 return root
             if cancel.is_set():
                 return None
-            return install(vm, pair, folder, release, previous, smoke, cancel, say)
+            return install(vm, pair, folder, release, previous, smoke, cancel, say, progress=progress)
         except (OSError, ValueError, RuntimeError, sp.SubprocessError, tarfile.TarError) as exc:
             if cancel.is_set():
                 return None

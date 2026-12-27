@@ -45,9 +45,15 @@ class Releases(unittest.TestCase):
         (root / 'viewer/core/rfb.js').touch()
         (root / 'image-id').write_text('b'*64, 'ascii')
 
-    def prepare(self, mode='launch'):
+    def prepare(self, mode='launch', progress=None):
         return updates.prepare({'profile': 'demo'}, self.data, self.legacy, self.offer,
-                               self.smoke, self.cancel, self.say, mode=mode)
+                               self.smoke, self.cancel, self.say, mode=mode, progress=progress)
+
+    def test_progress_reaches_download_and_build(self):
+        callback = Mock()
+        self.prepare('update', progress=callback)
+        for action in (self.latest, self.fetch, self.build):
+            self.assertIs(action.call_args.kwargs['progress'], callback)
 
     def test_first_declined_no_build_no_launch(self):
         self.offer.return_value = False
@@ -136,11 +142,89 @@ class OfflineBase(unittest.TestCase):
             root = Path(tmp)
             folder = root / 'debian-security/dists/trixie-security/main/binary-arm64'
             folder.mkdir(parents=True)
-            content = 'Filename: ' + item + '\nSHA256: ' + 'b'*64 + '\n\n'
+            content = 'Installed-Size: 500\nFilename: ' + item + '\nSize: 5\nSHA256: ' + 'b'*64 + '\n\n'
             (folder / 'Packages.xz').write_bytes(lzma.compress(content.encode()))
-            self.assertEqual(deps.hashes(root, {path}), {path: 'b'*64})
+            sizes = {}
+            self.assertEqual(deps.hashes(root, {path}, sizes=sizes), {path: 'b'*64})
+            self.assertEqual(sizes, {path: 5})
             with self.assertRaises(RuntimeError):
                 deps.hashes(root, {path + '.bad'})
+
+    def test_batch_counts_parallel_files_and_discards_partial_retry(self):
+        tunnel = Mock()
+        tunnel.quit.is_set.return_value = False
+        tunnel.online.is_set.return_value = True
+        first_attempt = threading.Event()
+        other_done = threading.Event()
+        checks = {'a.deb': 'a'*64, 'b.deb': 'b'*64}
+        sizes = {'a.deb': 9, 'b.deb': 5}
+
+        def fetch(_tunnel, url, local, *, sha256, size, label, progress):
+            self.assertEqual((size, sha256), (sizes[label], checks[label]))
+            progress(label, 0, size)
+            if label == 'b.deb':
+                self.assertTrue(first_attempt.wait(5))
+                progress(label, 5, size)
+                other_done.set()
+            elif not first_attempt.is_set():
+                progress(label, 4, size)
+                first_attempt.set()
+                self.assertTrue(other_done.wait(5))
+                raise RuntimeError('interrupted')
+            else:
+                progress(label, 9, size)
+            local.touch()
+
+        reports = []
+        with tempfile.TemporaryDirectory() as tmp, patch.object(download, 'download_file', side_effect=fetch):
+            deps._fetch_packages(tunnel, Path(tmp), checks, sizes, lambda *r: reports.append(r))
+        self.assertEqual(reports[0], ('Пакеты Debian', 0, 14))
+        self.assertEqual(reports[-1], ('Пакеты Debian', 14, 14))
+        self.assertTrue(all(0 <= count <= total == 14 for _, count, total in reports))
+        self.assertEqual([count for _, count, _ in reports], [0, 4, 9, 5, 14])
+
+    def test_batch_unknown_size_reports_only_bytes(self):
+        def fetch(*args, label, progress, **kwargs):
+            progress(label, 3, 3)
+        reports = []
+        with patch.object(deps, '_fetch', side_effect=fetch):
+            deps._fetch_packages(Mock(), Path('test'), {'a': 'A', 'b': 'B'}, {'a': 3, 'b': None},
+                                 lambda *r: reports.append(r))
+        self.assertEqual(reports[-1], ('Пакеты Debian', 6, None))
+        self.assertTrue(all(total is None for _, _, total in reports))
+
+    def test_ssh_base_reports_rootfs_each_index_and_final_build(self):
+        item = 'pool/main/a/abc/abc_1_arm64.deb'
+        apt = ("'file:/repo/debian/" + item + "' abc.deb 5 MD5Sum:00").encode()
+        reports = []
+        tunnel = Mock()
+        tunnel.quit.is_set.return_value = False
+
+        def fetch(lease, url, path, *, label, progress, **kwargs):
+            self.assertIs(lease, tunnel)
+            data = b'test'
+            if path.name == 'Packages.xz':
+                data = lzma.compress(f'Filename: {item}\nSize: 5\nSHA256: {"a"*64}\n\n'.encode())
+            elif url.endswith('.deb'):
+                data = b'abcde'
+            path.write_bytes(data)
+            progress(label, len(data), len(data))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(deps.transport, 'Tunnel', return_value=tunnel), \
+                patch.object(deps.sp, 'run', return_value=Mock(returncode=1)), \
+                patch.object(deps.sp, 'check_output', return_value=apt), \
+                patch.object(download, 'download_file', side_effect=fetch):
+            root = Path(tmp) / 'base'
+            root.mkdir()
+            (root / 'Containerfile').write_text('RUN apt-get install -y --no-install-recommends abc && true')
+            deps.build_base(['podman'], {'profile': 'test'}, 'base', root, 'arm64',
+                            progress=lambda *r: reports.append(r))
+        tunnel.start.assert_called_once()
+        tunnel.stop.assert_called_once()
+        self.assertEqual(reports[0], ('Базовая система Debian', 4, 4))
+        self.assertEqual(sum(label.startswith('Индекс Debian') for label, _, _ in reports), len(deps.SUITES))
+        self.assertEqual(reports[-2:], [('Пакеты Debian', 5, 5), ('Сборка образа…', 0, None)])
 
     def test_no_registry_or_direct_apt(self):
         self.assertTrue(deps.PLAN.startswith('FROM scratch'))

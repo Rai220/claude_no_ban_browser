@@ -111,7 +111,7 @@ class Desktop:
                         '--proxy', 'http://127.0.0.1:17841', '--noproxy', '', url,
                         timeout=seconds + 5)
 
-    def prepare(self, offer, mode='launch'):
+    def prepare(self, offer, mode='launch', progress=None):
         def smoke(root):
             display = self.portable.for_test(self.pair) if self.portable else None
             candidate = Desktop(self.pair, portable=display, test=True)
@@ -125,7 +125,10 @@ class Desktop:
                 candidate.close()
 
         data = self.portable.root if self.portable else DATA
-        root = updates.prepare(self.pair, data, self.root, offer, smoke, self.quit, say, mode=mode)
+        if progress is None:
+            progress = runtime.DownloadProgress(lambda *args: say('STATUS ' + runtime.progress_text(*args)))
+        root = updates.prepare(self.pair, data, self.root, offer, smoke, self.quit, say,
+                               mode=mode, progress=progress)
         if root is None or self.quit.is_set():
             return False
         self.root = root

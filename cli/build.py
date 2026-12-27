@@ -40,7 +40,7 @@ def stage(dest):
         path.chmod(0o644)
 
 
-def build(vm, pair):
+def build(vm, pair, progress=None):
     from deps import build_base
 
     PIN.parent.mkdir(mode=0o700, exist_ok=True)
@@ -50,8 +50,11 @@ def build(vm, pair):
         runtime.mkdir()
         (base / 'Containerfile').write_bytes(normalized(HERE / 'Containerfile.base'))
         stage(runtime)
-        build_base(vm, pair, BASE, base)
-        sp.run(vm + ['build', '--network=none', '--pull=never', '--tag', IMAGE, str(runtime)], check=True)
+        build_base(vm, pair, BASE, base, **({'progress': progress} if progress is not None else {}))
+        if progress is not None:
+            progress('Собираю окружение Claude Code…', 0, None)
+        sp.run(vm + ['build', '--network=none', '--pull=never', '--tag', IMAGE, str(runtime)],
+               check=True, stderr=sp.PIPE if progress else None)
         digest = sp.check_output(vm + ['image', 'inspect', '--format', '{{.Id}}', IMAGE],
                                  text=True).strip().removeprefix('sha256:')
         if not re.fullmatch('[0-9a-f]{64}', digest):
