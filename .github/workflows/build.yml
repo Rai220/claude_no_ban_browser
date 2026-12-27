@@ -30,6 +30,7 @@ jobs:
           python3 scripts/test_release.py
           python3 -B desktop/test_companion.py
           node scripts/test_launcher.js
+          node scripts/test_apps.js
 
   portable:
     name: CLI + Desktop · ${{ matrix.os }}
@@ -57,6 +58,8 @@ jobs:
           python -IB desktop/test_portable.py
           python -IB desktop/test_download.py
           python -IB desktop/test_updates.py
+          python -IB desktop/test_app_terminal.py
+          python -IB desktop/test_browser_apps.py
           python -IB server/test_server.py
           python -B desktop/test_bridge.py
           python -IB desktop/portable.py --help

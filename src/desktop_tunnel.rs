@@ -65,7 +65,7 @@ fn matches(selected: &Profile, current: &Profile) -> bool {
         && selected.identity == current.identity
 }
 
-fn unchanged(p: &Profile) -> bool {
+pub(crate) fn unchanged(p: &Profile) -> bool {
     profile(&p.name, &p.store_id).is_some_and(|now| matches(p, &now))
 }
 

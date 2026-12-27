@@ -16,7 +16,7 @@ pub(super) struct Pages {
     context: std::cell::RefCell<wry::WebContext>,
     #[cfg(target_os = "linux")]
     languages: Vec<String>,
-    events: EventLoopProxy<UserEvent>,
+    pub(super) events: EventLoopProxy<UserEvent>,
     allowed: Cell<bool>,
     user_agent: Option<String>,
     identity_script: String,

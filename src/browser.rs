@@ -1,5 +1,6 @@
 //! Окно профиля: панель (адрес, закладки, пароли, настройки) и страница.
 
+mod apps;
 mod pages;
 #[cfg(target_os = "macos")]
 mod pair;
@@ -43,6 +44,7 @@ enum CheckTrigger {
 
 enum UserEvent {
     ToolbarIpc(String),
+    Apps(apps::Update),
     Page(usize, PageEvent),
     PopupReady(usize),
     NetStatus(CheckTrigger, Result<NetOk, String>),
@@ -85,6 +87,7 @@ impl std::fmt::Debug for UserEvent {
             Self::DesktopLink(_) => f.write_str("DesktopLink"),
             #[cfg(target_os = "macos")]
             Self::TabControl(_) => f.write_str("TabControl"),
+            Self::Apps(_) => f.write_str("Apps"),
             Self::Activate => f.write_str("Activate"),
         }
     }
@@ -159,6 +162,7 @@ fn remove_tab(tabs: &mut Vec<Tab>, active: usize, index: usize) -> usize {
 struct App {
     pages: Rc<pages::Pages>,
     toolbar: WebView,
+    apps: apps::State,
     tabs: Vec<Tab>,
     active: usize,
     profile: Profile,
@@ -605,6 +609,7 @@ impl App {
                 self.toolbar_h = h.max(TOOLBAR_HEIGHT);
                 self.layout();
             }
+            op @ ("appStatus" | "appInstall" | "appOpen") => self.app_action(op, &s("app")),
             "go" => self.navigate(normalize_input(&s("input"))),
             "home" => {
                 #[cfg(target_os = "macos")]
@@ -790,6 +795,7 @@ impl App {
         }
         match ev {
             UserEvent::ToolbarIpc(body) => self.on_toolbar(&body),
+            UserEvent::Apps(update) => self.app_update(update),
             UserEvent::PopupReady(id) => {
                 if let Some(tab) = self.pages.take_popup(id) && self.net == NetState::Ok {
                     self.tabs.push(tab);
@@ -1008,6 +1014,7 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     let mut app = App {
         pages: pages::Pages::new(window, layout, events.clone(), &profile)?,
         toolbar,
+        apps: apps::State::default(),
         tabs: vec![Tab::new(url.unwrap_or_default())],
         active: 0,
         passwords: PasswordStore::open(&profile),

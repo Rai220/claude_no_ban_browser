@@ -85,6 +85,9 @@ def select_profile(opts):
         if str(exc) == build.SERVER_HINT:
             raise
         raise RuntimeError(f'{exc} Профиль «{opts.profile}». {build.SERVER_HINT}') from None
+    expected = os.environ.get('MINIBROWSER_EXPECT_STORE_ID')
+    if expected and pair.get('store_id') != expected:
+        raise RuntimeError('SSH-профиль изменился. Откройте его в minibrowser заново.')
     country = PRESETS[opts.preset][1]
     if pair.get('country') != country:
         raise ValueError(f'Профиль {opts.profile} должен проверять страну {country}.')

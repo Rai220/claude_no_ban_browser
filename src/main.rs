@@ -9,6 +9,7 @@
 //!   внешний IP не в стране профиля — сеть блокируется.
 //! * Пароли — в зашифрованном хранилище браузера.
 
+mod apps_assets;
 mod browser;
 mod desktop;
 mod desktop_tunnel;

@@ -81,7 +81,11 @@ def machine():
         args = [podman, '--remote=false']
     elif sys.platform in ('darwin', 'win32'):
         def inspect():
-            records = _json([podman, 'machine', 'inspect', VM])
+            try:
+                records = _json([podman, 'machine', 'inspect', VM])
+            except RuntimeError as exc:
+                raise RuntimeError('Проверьте podman-machine-default в Podman Desktop. Если машины ещё нет, '
+                                   'создайте её без прав root (podman machine init --rootful=false).') from exc
             if len(records) != 1 or records[0]['Name'] != VM or records[0]['Rootful']:
                 raise RuntimeError('Нужна локальная машина podman-machine-default в режиме rootless.')
             return records[0]

@@ -1,6 +1,7 @@
 """Build the CLI runtime with the selected SSH profile. No user data in either context."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess as sp
@@ -15,7 +16,7 @@ from runtime import console_utf8, machine
 
 IMAGE = 'localhost/minibrowser-cli:1'
 BASE = 'localhost/minibrowser-cli-base:1'
-PIN = HERE / '.work' / 'image-id'
+PIN = Path(os.environ.get('MINIBROWSER_CLI_DATA') or HERE / '.work') / 'image-id'
 INPUTS = (HERE / 'Containerfile', HERE / 'guest.py', SHARED / 'guest/check.py', SHARED / 'bridge.py')
 SERVER_HINT = transport.SERVER_HINT
 
