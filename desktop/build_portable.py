@@ -1,4 +1,4 @@
-"""Build the optional desktop image locally from a user-provided Linux package."""
+"""Build Desktop offline from a pinned local package or a verified release."""
 import argparse
 import hashlib
 import io
@@ -12,6 +12,12 @@ import tarfile
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import deps
+import runtime
+import transport
+from download import version_key
+
 VERSION = '20.3155.1'
 # Anthropic stable Release.gpg -> Release -> main/binary-{arch}/Packages.
 # Signing-key fingerprint 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE.
@@ -20,23 +26,28 @@ PINS = {
     'amd64': 'b4182c37a38a98a48b48e0d578f4a5af97ec6994f9dc590a3487ee0ec4276a82',
 }
 BASE = 'localhost/claude-us-base:1'
-PACKAGE = 'localhost/claude-us-package:' + VERSION
-DESKTOP = 'localhost/claude-us-desktop:' + VERSION
+PACKAGE = 'localhost/claude-us-package:'
+DESKTOP = 'localhost/claude-us-desktop:'
 
 
-def verified_copy(package, dest):
+def verified_copy(package, dest, release=None):
     """Hash the exact bytes staged for dpkg before invoking Podman."""
     if not package.is_file():
         raise ValueError('Укажите локальный .deb из репозитория Anthropic.')
+    pins, version = PINS, VERSION
+    if release is not None:
+        if release.arch not in PINS or version_key(release.version) < version_key(VERSION):
+            raise ValueError('Недопустимая архитектура или версия Claude Desktop.')
+        pins, version = {release.arch: release.sha256}, release.version
     digest = hashlib.sha256()
     with package.open('rb') as src, dest.open('xb') as out:
         for block in iter(lambda: src.read(1024 * 1024), b''):
             digest.update(block)
             out.write(block)
-    for arch, expected in PINS.items():
+    for arch, expected in pins.items():
         if digest.hexdigest() == expected:
             return arch
-    raise ValueError(f'Неверная сумма SHA-256. Нужен Claude Desktop {VERSION} для arm64 или amd64.')
+    raise ValueError(f'Неверная сумма SHA-256. Нужен Claude Desktop {version} для {" или ".join(pins)}.')
 
 
 def write_text(dest, source):
@@ -45,25 +56,27 @@ def write_text(dest, source):
     dest.chmod(0o755 if dest.name == 'browser' else 0o644)
 
 
-def stage_inputs(root, package):
-    """Keep the online Debian build context completely separate from the vendor package."""
+def stage_inputs(root, package, release=None):
+    """Keep the Debian dependency context separate from the vendor package."""
     base, pkg, session = (root / name for name in ('base', 'package', 'session'))
     for folder in (base, pkg, session):
         folder.mkdir()
-    arch = verified_copy(package, pkg / 'claude.deb')
+    arch = verified_copy(package, pkg / 'claude.deb', release)
+    digest = PINS[arch] if release is None else release.sha256
+    version = VERSION if release is None else release.version
     write_text(base / 'Containerfile', (HERE / 'Containerfile.base').read_text('utf-8'))
     recipe = (HERE / 'Containerfile.package').read_text('utf-8')
     # The original Mac recipe embeds the arm64 pin. Replace only that exact
     # literal in the private staging directory, retaining the in-guest check.
     if recipe.count(PINS['arm64']) != 1 or 'sha256sum -c -' not in recipe:
         raise ValueError('Обновите проверенные контрольные суммы сборщика.')
-    write_text(pkg / 'Containerfile', recipe.replace(PINS['arm64'], PINS[arch]))
+    write_text(pkg / 'Containerfile', recipe.replace(PINS['arm64'], digest))
     for name in ('managed-settings.json', 'chromium.json'):
         write_text(pkg / name, (HERE / 'guest' / name).read_text('utf-8'))
     recipe = (HERE / 'Containerfile').read_text('utf-8')
-    if recipe.splitlines()[0] != 'FROM ' + PACKAGE:
+    if recipe.splitlines()[0] != 'FROM ' + PACKAGE + VERSION:
         raise ValueError('Версия базового пакета не совпала с Containerfile.')
-    write_text(session / 'Containerfile', recipe)
+    write_text(session / 'Containerfile', recipe.replace(PACKAGE + VERSION, PACKAGE + version, 1))
     # Only the explicit COPY list belongs in this context, never .work or user data.
     for line in recipe.splitlines():
         if line.startswith('COPY '):
@@ -116,22 +129,33 @@ def publish(stage, data):
         raise
 
 
-def build(package, data, machine):
+def build(package, data, machine, pair=None, release=None, cancel=None):
+    def check_cancelled():
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError('Сборка Claude Desktop отменена.')
+
+    check_cancelled()
     if data.is_symlink():
         raise ValueError('Недопустимый каталог данных.')
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='desktop-build-', dir=data) as temp:
         stage = Path(temp)
-        arch = stage_inputs(stage, package)
+        arch = stage_inputs(stage, package, release)
+        version = VERSION if release is None else release.version
+        check_cancelled()
         podman = machine()
         info = sp.check_output(podman + ['info', '--format',
                                         '{{.Host.Arch}} {{.Host.Security.Rootless}}']).decode().split()
         if info != [arch, 'true']:
             raise ValueError(f'Для этого пакета нужен rootless Podman с архитектурой {arch}.')
-        for folder, tag in (('base', BASE), ('package', PACKAGE), ('session', DESKTOP)):
-            options = ['--arch', arch] if folder == 'base' else ['--network=none', '--pull=never']
-            sp.run(podman + ['build', *options, '-t', tag, str(stage / folder)], check=True)
-        image = sp.check_output(podman + ['image', 'inspect', '--format', '{{.Id}}', DESKTOP]).strip()
+        check_cancelled()
+        deps.build_base(podman, pair, BASE, stage / 'base', arch, cancel=cancel)
+        for folder, tag in (('package', PACKAGE + version), ('session', DESKTOP + version)):
+            check_cancelled()
+            sp.run(podman + ['build', '--network=none', '--pull=never', '-t', tag, str(stage / folder)],
+                   check=True, stdout=sys.stderr)
+        check_cancelled()
+        image = sp.check_output(podman + ['image', 'inspect', '--format', '{{.Id}}', DESKTOP + version]).strip()
         image = image.removeprefix(b'sha256:')
         if not re.fullmatch(b'[a-f0-9]{64}', image):
             raise ValueError('Не удалось проверить ID образа.')
@@ -145,21 +169,32 @@ def build(package, data, machine):
         (viewer / 'COPYRIGHT').write_bytes(sp.check_output(run + ['cat', '/usr/share/doc/novnc/copyright']))
         for name in ('index.html', 'viewer.js'):
             write_text(viewer / name, (HERE / 'web' / name).read_text('utf-8'))
+        check_cancelled()
         publish(stage, data)
-        print(f'Claude Desktop {VERSION} ({arch}) · {image.decode()[:12]}')
-        print(data)
+        print(f'Claude Desktop {version} ({arch}) · {image.decode()[:12]}', file=sys.stderr)
+        print(data, file=sys.stderr)
 
 
 def main():
-    sys.path.insert(0, str(HERE))
-    import runtime
     runtime.console_utf8()
     parser = argparse.ArgumentParser(description='Собрать локальный образ Claude Desktop для Podman.')
     parser.add_argument('deb', type=Path, help=f'Локальный пакет {VERSION} (arm64 или amd64)')
+    parser.add_argument('--profile', metavar='NAME', help='SSH-профиль minibrowser для загрузки зависимостей')
+    parser.add_argument('--out', type=Path, metavar='PATH', help='Каталог для image-id и viewer')
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        build(args.deb, runtime.data_dir(), runtime.machine)
+        if args.profile is None:
+            profiles = transport.profiles()
+            if not profiles:
+                raise RuntimeError(transport.SERVER_HINT)
+            if len(profiles) > 1:
+                names = ', '.join(p['profile'] for p in profiles)
+                raise ValueError(f'Укажите --profile NAME. Доступные SSH-профили: {names}.')
+            pair = profiles[0]
+        else:
+            pair = transport.load_pair(args.profile)
+        build(args.deb, args.out or runtime.data_dir(), runtime.machine, pair=pair)
     except (OSError, ValueError, RuntimeError, sp.SubprocessError, tarfile.TarError) as exc:
         parser.exit(1, f'Ошибка сборки: {exc}\n')
 

@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, '/opt')
-from check import PROXY, check_container
+from check import PROXY, check_container, check_launch
 
 PUBLIC_KEY = 'https://downloads.claude.ai/keys/claude-code.asc'
 REPO = 'https://downloads.claude.ai/claude-code-releases'
@@ -34,8 +34,11 @@ def target():
 
 def fetch(url, dest, seconds=30):
     # Do not read curlrc, use ambient proxy settings or retry via direct egress.
+    size_limit = 1024 * 1024 * 1024 if seconds >= 600 else 2 * 1024 * 1024
     sp.run(['/usr/bin/curl', '-q', '--silent', '--show-error', '--fail', '--location',
-            '--proto', '=https', '--noproxy', '', '--proxy', PROXY, '--max-time', str(seconds),
+            '--proto', '=https', '--proto-redir', '=https', '--noproxy', '', '--proxy', PROXY,
+            '--header', 'Cache-Control: no-cache', '--max-filesize', str(size_limit),
+            '--max-time', str(seconds),
             '--output', str(dest), url], check=True, timeout=seconds + 5,
            env={}, stdin=sp.DEVNULL)
 
@@ -71,26 +74,80 @@ def verify_binary(file, checksum):
         raise ValueError('SHA-256 файла Claude Code не совпал с подписанным манифестом.')
 
 
+def manifest(work, release, arch):
+    fetch(PUBLIC_KEY, work / 'key.asc')
+    for name in ('manifest.json', 'manifest.json.sig'):
+        fetch(f'{REPO}/{release}/{name}', work / name)
+    return verify_manifest(work, release, arch)
+
+
+def latest():
+    # "latest" is only a locator. A candidate must have an Anthropic signature
+    # on a manifest with exactly this version and an entry for our architecture.
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        fetch(f'{REPO}/latest', work / 'candidate')
+        release = version((work / 'candidate').read_text(encoding='ascii').strip())
+        manifest(work, release, target())
+        return release
+
+
+def installed():
+    pin = DIST / 'version'
+    if not pin.is_file():
+        return None
+    release = version(pin.read_text(encoding='ascii').strip())
+    directory = DIST / release
+    if not all((directory / name).is_file() for name in
+               ('claude', 'key.asc', 'manifest.json', 'manifest.json.sig')):
+        return None
+    return release
+
+
+def smoke(binary, release):
+    # Dedicated installer container: no project, accounts or profile home.
+    with contextlib.redirect_stdout(sys.stderr):
+        check_launch()
+    with tempfile.TemporaryDirectory() as fresh:
+        env = dict(os.environ, HOME=fresh, CLAUDE_CONFIG_DIR=fresh + '/.claude',
+                   DISABLE_AUTOUPDATER='1')
+        output = sp.check_output([str(binary), '--version'], env=env, cwd=fresh,
+                                 timeout=30, stdin=sp.DEVNULL, stderr=sp.DEVNULL)
+        if output.decode().strip().split(' ', 1)[0] != release:
+            raise ValueError('Новая версия не прошла проверку. Прежний выбор сохранён.')
+
+
 def install(release):
+    release = version(release)
     arch = target()
     with tempfile.TemporaryDirectory(dir=DIST) as tmp:
         work = Path(tmp) / 'release'
         work.mkdir(mode=0o700)
-        fetch(PUBLIC_KEY, work / 'key.asc')
-        for filename in ('manifest.json', 'manifest.json.sig'):
-            fetch(f'{REPO}/{release}/{filename}', work / filename)
-        checksum = verify_manifest(work, release, arch)
+        checksum = manifest(work, release, arch)
         dest = DIST / release
-        if dest.exists():
-            verify_binary(dest / 'claude', checksum)
+        current = dest / 'claude'
+        complete = current.is_file() and all((dest / name).is_file() for name in
+                                              ('key.asc', 'manifest.json', 'manifest.json.sig'))
+        if complete:
+            verify_binary(current, checksum)
             if verify_manifest(dest, release, arch) != checksum:
                 raise ValueError('Локальная версия отличается от опубликованной.')
+            smoke(current, release)
         else:
             fetch(f'{REPO}/{release}/{arch}/claude', work / 'claude', 600)
             verify_binary(work / 'claude', checksum)
             (work / 'claude').chmod(0o500)
-            work.rename(dest)
-        # The old pin stays valid until every new file is verified.
+            smoke(work / 'claude', release)
+            old = Path(tmp) / 'incomplete'
+            if dest.exists():
+                dest.rename(old)
+            try:
+                work.rename(dest)
+            except OSError:
+                if old.exists():
+                    old.rename(dest)
+                raise
+        # Switching happens after a successful offline-integrity + live SSH smoke.
         pin = Path(tmp) / 'next'
         pin.write_text(release + '\n', encoding='ascii')
         pin.replace(DIST / 'version')
@@ -101,18 +158,25 @@ def main(args):
     os.umask(0o077)
     with contextlib.redirect_stdout(sys.stderr):
         check_container()
-    if args[0] == 'install':
-        install(version(args[1]))
+    if args == ['current']:
+        print(installed() or '-')
+        return
+    if args == ['latest']:
+        print(latest())
+        return
+    if len(args) == 2 and args[0] == 'install':
+        install(args[1])
         return
     if args[0] != 'run':
         raise ValueError('Неизвестный режим.')
-    if not (DIST / 'version').is_file():
-        raise RuntimeError('Сначала установите Claude Code командой --install ВЕРСИЯ.')
-    release = version((DIST / 'version').read_text(encoding='ascii').strip())
+    release = installed()
+    if release is None:
+        raise RuntimeError('Claude Code не установлен. Повторите запуск с --update.')
     folder = DIST / release
     binary = folder / 'claude'
     verify_binary(binary, verify_manifest(folder, release, target()))
-    fetch(PUBLIC_KEY, '/dev/null', 15)
+    with contextlib.redirect_stdout(sys.stderr):
+        check_launch()
     os.execv(binary, ['claude', *args[1:]])
 
 

@@ -69,6 +69,10 @@ class Display:
         self.share = share
         self.manual = manual
 
+    @staticmethod
+    def for_test(pair):
+        return Display(Workspace(pair), True)
+
     def show(self, url):
         if self.manual:
             print('Откройте локальную ссылку в течение двух минут. Не передавайте её другим людям.')
@@ -85,7 +89,7 @@ def select_profile(name):
     if len(pairs) == 1:
         return pairs[0]
     if not pairs:
-        raise RuntimeError('Создайте и проверьте SSH-профиль в minibrowser.')
+        raise RuntimeError(transport.SERVER_HINT)
     if not sys.stdin.isatty():
         raise RuntimeError('Укажите --profile с точным именем SSH-профиля.')
     for n, row in enumerate(pairs, 1):
@@ -96,13 +100,23 @@ def select_profile(name):
     return pairs[index - 1]
 
 
+def offer(profile, release, current):
+    if not sys.stdin.isatty():
+        if current:
+            return False
+        raise RuntimeError('Для первой установки выполните запуск с --update.')
+    action = 'Обновить Claude Desktop с ' + current + ' до' if current else 'Скачать Claude Desktop'
+    print(f'{action} {release.version} ({release.size / 2**20:.0f} МиБ) и зависимости через SSH «{profile}»?')
+    return input('[д/N] ').strip().lower() in ('д', 'да', 'y', 'yes')
+
+
 def run(opts):
     if opts.network_test and (opts.write or opts.workspace):
         raise ValueError('Сетевой тест использует только временный профиль без файлов.')
     pair = select_profile(opts.profile)
     display = Display(Workspace(pair, opts.workspace, opts.write), opts.no_open)
-    if not (display.root / 'image-id').is_file() or not (display.root / 'viewer/core/rfb.js').is_file():
-        raise RuntimeError('Сначала соберите Desktop с помощью desktop/build_portable.py.')
+    display.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mode = 'test' if opts.network_test else 'check' if opts.check_update else 'update' if opts.update else 'launch'
     session = desktop.Desktop(pair, portable=display, test=opts.network_test)
     with (display.root / (session.name + '.lock')).open('a+b') as lock:
         try:
@@ -111,7 +125,8 @@ def run(opts):
             raise RuntimeError('Уже открыто окно этого профиля.') from None
         signal.signal(signal.SIGTERM, lambda *_: session.quit.set())
         try:
-            session.start()
+            if session.prepare(offer, mode) and mode in ('launch', 'test'):
+                session.start()
         finally:
             session.close()
 
@@ -123,12 +138,15 @@ def main():
     parser.add_argument('--workspace', type=Path, help='Папка для /workspace, по умолчанию только чтение')
     parser.add_argument('--write', action='store_true', help='Разрешить изменение файлов в /workspace')
     parser.add_argument('--no-open', action='store_true', help='Показать приватную ссылку вместо открытия браузера')
-    parser.add_argument('--network-test', action='store_true', help='Проверить туннель и одноразовый профиль')
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--check-update', action='store_true', help='Только проверить обновления через SSH')
+    actions.add_argument('--update', action='store_true', help='Установить или обновить Desktop без открытия окна')
+    actions.add_argument('--network-test', action='store_true', help='Проверить туннель и одноразовый профиль')
     try:
         run(parser.parse_args())
     except KeyboardInterrupt:
         return 130
-    except (OSError, ValueError, RuntimeError, KeyError, sp.SubprocessError) as exc:
+    except (OSError, EOFError, ValueError, RuntimeError, KeyError, sp.SubprocessError) as exc:
         parser.exit(1, f'Запуск остановлен. {exc}\n')
     return 0
 

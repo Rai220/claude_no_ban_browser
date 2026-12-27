@@ -2,17 +2,19 @@
 
 В этой версии работает [официальный клиент Claude Desktop для Linux](https://code.claude.com/docs/en/desktop-linux). Он запускается в локальном Linux-контейнере Podman, графическое окно отображается в локальной вкладке через noVNC. При открытии вкладки браузер получает картинку и передаёт ввод. Запросы к Claude выполняет клиент в контейнере. Публиковать порты Podman и устанавливать VNC-клиент не нужно.
 
-| Система | Что потребуется |
+Заранее установите minibrowser из этой ветки, Python 3.9+, OpenSSH Client, GnuPG (`gpg`, в Windows подойдёт Gpg4win) и локальный Podman в режиме rootless. Установщик Claude не меняет набор системных программ на компьютере.
+
+| Система | Дополнительные требования |
 | --- | --- |
-| macOS 14+, Apple Silicon или Intel | Python 3.10+, Podman Machine, браузер для локального окна. Для Apple Silicon есть также [оболочка Swift](README.md). |
-| Linux x86-64 или ARM64 | Python 3.10+, локальный rootless Podman с поддержкой user namespaces, графический браузер. Для minibrowser нужны зависимости WebKitGTK. |
-| Windows x64 | Python 3.10+ с `py -3`, OpenSSH Client, [Podman для Windows](https://podman-desktop.io/docs/installation/windows-install) с локальной Linux-машиной WSL 2, браузер. Команды ниже выполняйте в PowerShell на Windows. |
+| macOS 14+, Apple Silicon или Intel | Podman Machine, браузер для локального окна. Для Apple Silicon есть также [оболочка Swift](README.md). |
+| Linux x86-64 или ARM64 | Поддержка user namespaces, графический браузер. Для minibrowser нужны зависимости WebKitGTK. |
+| Windows x64 | Команда `py -3`, [Podman для Windows](https://podman-desktop.io/docs/installation/windows-install) с локальной Linux-машиной WSL 2, браузер. Команды ниже выполняйте в PowerShell на Windows. |
 
 ## 1. Подготовить minibrowser
 
-Используйте checkout со всеми сценариями и соответствующую сборку браузера. Сборка только из ZIP старого релиза может не знать `--desktop-profiles`. [Сборка из исходников](../README.md#сборка-и-проверка) и [настройка SSH-профилей](../cli/README.md#1-подготовить-профили) одинаковы для CLI и Desktop. Команды далее выполняются из корня репозитория.
+[Соберите minibrowser](../README.md#сборка-и-проверка) и [добавьте SSH-профиль](../README.md#первый-профиль). Если сервера ещё нет, [настройте VM и проверьте туннель](../server/README.md). Понадобится локальная переадресация TCP через SSH. Выполнять команды на сервере для загрузки и запуска клиента не нужно. Далее все команды выполняются из корня репозитория.
 
-На Mac и Windows, если машины `podman-machine-default` ещё нет, выполните `podman machine init`. Требуется режим rootless. Остановленную машину программа запустит сама. Под Linux запускайте Podman от обычного пользователя. Убедитесь, что в `podman info` указаны Linux и `rootless: true`.
+На Mac и Windows, если машины `podman-machine-default` ещё нет, выполните `podman machine init`. Для проверки вручную запустите остановленную машину командой `podman machine start`. При запуске Desktop это происходит автоматически. Под Linux запускайте Podman от обычного пользователя. Убедитесь, что в `podman info` указаны Linux и `rootless: true`.
 
 **macOS и Linux**
 
@@ -32,53 +34,43 @@ podman info --format '{{.Host.Arch}} {{.Host.Security.Rootless}}'
 
 Если используете другой путь, задайте абсолютный путь в `MINIBROWSER_BIN`. На Mac по умолчанию используется `/Applications/minibrowser.app/Contents/MacOS/minibrowser`. На Windows и Linux система ищет программу в PATH и затем в `target/release`. Список должен содержать выбранный профиль SSH. Обычные SOCKS и HTTP-профили в нём отсутствуют.
 
-## 2. Подготовить официальный пакет
+## 2. Запустить клиент
 
-Для создания образа нужен файл **20.3155.1** под архитектуру Linux-машины из шага 1. Сверяйте версию и архитектуру. Сборщик проверит SHA-256 и остановится при несовпадении. Программа Claude и её установщик в Git не входят.
-
-| Podman | Официальный файл Anthropic | SHA-256 |
-| --- | --- | --- |
-| amd64 | [claude-desktop_20.3155.1_amd64.deb](https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_20.3155.1_amd64.deb) | `b4182c37a38a98a48b48e0d578f4a5af97ec6994f9dc590a3487ee0ec4276a82` |
-| arm64 | [claude-desktop_20.3155.1_arm64.deb](https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/claude-desktop_20.3155.1_arm64.deb) | `720978eb8ae541f20a95afa235dabae9e5bda75112775bf9db9ff207949ca948` |
-
-Загрузите пакет через свой SSH-профиль и сохраните вне репозитория. Если файл уже есть, повторная загрузка не требуется. Пример для сервера `work-ssh` из SSH-конфига с проверенным ключом хоста. В Windows PowerShell 5.1 встроенное перенаправление вывода может испортить бинарный файл, поэтому для всех систем можно использовать Python. Сохраните следующий фрагмент во временный файл и замените имя сервера и архитектуру на свои.
-
-```python
-from pathlib import Path
-import subprocess
-
-arch = "amd64"  # arm64 для Apple Silicon
-name = f"claude-desktop_20.3155.1_{arch}.deb"
-base = "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/claude-desktop/"
-with (Path.home() / "Downloads" / name).open("xb") as out:
-    subprocess.run(["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-                    "work-ssh", "curl", "-fsSL", "--proto", "=https", base + name],
-                   check=True, stdout=out)
-```
-
-Сборка загружает системные зависимости Debian. Пакет Claude устанавливается на следующем этапе без сети. Образ и служебные файлы создаются только локально. При смене версии проверьте подпись индекса Anthropic, обновите обе суммы в сборщике, версию в Containerfile и повторите сборку.
-
-## 3. Собрать, проверить и запустить
+Вместо `us_harness` укажите точное имя из списка. Если опустить `--profile`, единственный профиль выбирается автоматически, а при нескольких терминал предложит выбор.
 
 **macOS и Linux**
 
 ```sh
-arch=$(podman info --format '{{.Host.Arch}}')
-python3 -IB desktop/build_portable.py "$HOME/Downloads/claude-desktop_20.3155.1_${arch}.deb"
-./desktop/launch.sh --profile us_harness --network-test
 ./desktop/launch.sh --profile us_harness
 ```
 
 **Windows PowerShell**
 
 ```powershell
-$arch = podman info --format '{{.Host.Arch}}'
-py -3 -IB desktop/build_portable.py "$HOME\Downloads\claude-desktop_20.3155.1_${arch}.deb"
-.\desktop\launch.cmd --profile uae_harness --network-test
-.\desktop\launch.cmd --profile uae_harness
+.\desktop\launch.cmd --profile us_harness
 ```
 
-Есть и прямой вызов `python3 -IB desktop/portable.py` или `py -3 -IB desktop/portable.py`. Без `--profile` терминал предлагает список профилей, если их несколько. Если автоматическое открытие браузера недоступно, запустите с `--no-open` и откройте выданную локальную ссылку в течение двух минут. Ссылка даёт доступ к экрану этого сеанса. Не пересылайте её.
+Можно также вызвать `python3 -IB desktop/portable.py --profile us_harness` или `py -3 -IB desktop/portable.py --profile us_harness`.
+
+Если образа нет, подтвердите загрузку и сборку. Оболочка сама выбирает пакет для архитектуры Linux-машины Podman (`amd64` или `arm64`). После проверки откроется локальная вкладка с рабочим окном. Если браузер не открывается автоматически, запустите с `--no-open` и откройте выданную ссылку в течение двух минут. Ссылка даёт доступ к экрану этого сеанса. Не пересылайте её.
+
+## 3. Проверить и обновить
+
+При обычном запуске в терминале оболочка проверяет наличие новой версии. Можно согласиться на обновление или продолжить работу с установленной версией. Для отдельной проверки или установки добавьте один параметр в конец команды запуска.
+
+| Параметр | Что произойдёт |
+| --- | --- |
+| `--check-update` | Проверка подписанного индекса и доступной версии без установки и запуска клиента. |
+| `--update` | Установка или обновление с проверкой во временном профиле. Рабочее окно не открывается. |
+| `--network-test` | Проверка сети с уже установленным образом. Скачивания и обновления нет. |
+
+Например, для установки без открытия рабочего окна выполните `./desktop/launch.sh --profile us_harness --update` или `.\desktop\launch.cmd --profile us_harness --update`.
+
+Установщик получает стабильный индекс Anthropic, пакет Claude и недостающие зависимости Debian через SOCKS5 выбранного SSH-профиля. Имена серверов загрузки разрешаются через SSH. Прямого резервного подключения нет. Перед установкой проверяются подписи индексов Anthropic и Debian, размер и SHA-256 пакета. Все этапы сборки Podman выполняются с `--network=none --pull=never`. Бинарник Claude в репозиторий не входит.
+
+Новый образ проверяется во временном профиле до переключения. При неудачном обновлении обычный запуск использует прежнюю версию с рабочим туннелем. При сбое первой установки клиент останется закрытым.
+
+## Работа с клиентом
 
 - **Вход.** Откроется окно официального клиента. Внешние ссылки для авторизации открываются в Chromium в том же контейнере. Входите отдельно в каждом профиле. Встроенный вход через уже открытую вкладку minibrowser, доступ к экрану Mac и инструменты macOS доступны в [нативной оболочке Apple Silicon](README.md).
 - **Файлы.** По умолчанию каталоги хоста не подключены. Добавьте `--workspace ./project`, чтобы открыть существующую папку только для чтения по пути `/workspace`. Для разрешения записи и удаления добавьте `--write`. Выбирайте отдельный каталог без ключей и служебных сокетов. Папка должна быть доступна из Podman. В Windows используйте путь на локальном диске. В Linux учитывайте права SELinux и права владельца.

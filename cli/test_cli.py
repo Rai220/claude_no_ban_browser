@@ -158,6 +158,162 @@ class LauncherTests(unittest.TestCase):
                              {'Containerfile', 'guest.py', 'check.py', 'bridge.py'})
 
 
+class UpdateTests(unittest.TestCase):
+    def test_missing_profile_precedes_build(self):
+        with patch.object(launch.transport, 'load_pair', side_effect=RuntimeError('missing')), \
+                patch.object(launch, 'machine') as podman, patch.object(build, 'build') as construct:
+            with self.assertRaisesRegex(RuntimeError, 'server/README.md'):
+                launch.main(['us', '--update'])
+            podman.assert_not_called()
+            construct.assert_not_called()
+
+    def test_explicit_modes_and_semver(self):
+        self.assertEqual(launch.options(['uae', '--check-update']).mode, 'check')
+        self.assertEqual(launch.options(['uae', '--update']).mode, 'update')
+        self.assertTrue(launch.newer('2.10.0', '2.9.555'))
+        self.assertFalse(launch.newer('2.3.2', '2.3.2'))
+        self.assertFalse(launch.newer('2.3.2', '3.0.0'))
+        self.assertRaises(ValueError, launch.options, ['us', '--update', '1.2.3'])
+        self.assertEqual(launch.options(['us', '--', '--update']).args, ['--update'])
+
+    def test_image_absent_never_downloads_without_consent(self):
+        opts = launch.options(['us'])
+        with patch.object(launch, 'image_id', return_value=None), patch.object(launch, 'confirm') as confirm, \
+                patch.object(build, 'build', return_value='new') as create:
+            confirm.return_value = False
+            self.assertRaises(RuntimeError, launch.prepare_image, opts, pair(), [])
+            self.assertRaises(RuntimeError, launch.prepare_image,
+                              launch.options(['us', '--check-update']), pair(), [])
+            create.assert_not_called()
+            confirm.return_value = True
+            self.assertEqual(launch.prepare_image(opts, pair(), []), 'new')
+            create.assert_called_once_with([], pair())
+            self.assertEqual(launch.prepare_image(launch.options(['us', '--install', '2.1.354']), pair(), []), 'new')
+
+    def test_image_upgrade_and_local_presence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(build, 'PIN', Path(tmp) / 'pin'), \
+                patch.object(subprocess, 'run') as probe:
+            self.assertIsNone(launch.image_id([]))
+            build.PIN.write_text('a' * 64 + '\n')
+            self.assertIsNone(launch.image_id([]))
+            probe.assert_not_called()
+            build.PIN.write_text('a' * 64 + '\n' + build.recipe_id() + '\n')
+            probe.return_value.returncode = 0
+            self.assertEqual(launch.image_id(['podman']), 'a' * 64)
+            self.assertEqual(probe.call_args.args[0], ['podman', 'image', 'exists', 'a' * 64])
+            probe.return_value.returncode = 1
+            self.assertIsNone(launch.image_id(['podman']))
+
+    def test_build_through_ssh_only(self):
+        fake, calls = Mock(), []
+
+        def build_base(vm, profile, tag, folder):
+            calls.append('ssh')
+            self.assertEqual((vm, profile, tag), (['podman'], pair(), build.BASE))
+            self.assertEqual([f.name for f in folder.iterdir()], ['Containerfile'])
+            self.assertIn('FROM scratch', (folder / 'Containerfile').read_text())
+
+        fake.build_base.side_effect = build_base
+
+        def local(args, **kwargs):
+            calls.append('offline')
+            self.assertEqual(args[:4], ['podman', 'build', '--network=none', '--pull=never'])
+            self.assertNotIn('apt-get', (Path(args[-1]) / 'Containerfile').read_text())
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(build, 'PIN', Path(tmp) / 'pin'), \
+                patch.dict(sys.modules, {'deps': fake}), patch.object(subprocess, 'run', side_effect=local), \
+                patch.object(subprocess, 'check_output', return_value='b' * 64):
+            self.assertEqual(build.build(['podman'], pair()), 'b' * 64)
+            self.assertEqual(calls, ['ssh', 'offline'])
+
+    def test_first_run_opt_in_and_exact_isolated_candidate(self):
+        start, install, next_session = Mock(), Mock(), Mock()
+        start.metadata.side_effect = [None, '2.10.0']
+        install.execute.return_value = 0
+        next_session.metadata.return_value = '2.10.0'
+        next_session.execute.return_value = 23
+        opts = launch.Options('us', 'fixture', 'run', ['hello'], Path('demo'), False)
+        with patch.object(launch, 'Session', side_effect=[start, install, next_session]) as create, \
+                patch.object(launch, 'interactive', return_value=True), patch.object(launch, 'confirm', return_value=True) as ask:
+            self.assertEqual(launch.run_session(opts, pair(), [], 'image'), 23)
+            ask.assert_called_once()
+            self.assertEqual(create.call_args_list[1].args[0], launch.Options('us', 'fixture', 'install', ['2.10.0']))
+            self.assertEqual(create.call_args_list[2].args[0], opts)
+            start.execute.assert_not_called()
+            next_session.metadata.assert_called_once_with('current')
+            for item in (start, install, next_session):
+                item.close.assert_called_once()
+
+    def test_failed_update_reopens_old_pin(self):
+        start, install, next_session = Mock(), Mock(), Mock()
+        start.metadata.side_effect = ['2.9.0', '2.10.0']
+        install.execute.return_value = 2
+        next_session.metadata.return_value = '2.9.0'
+        next_session.execute.return_value = 0
+        with patch.object(launch, 'Session', side_effect=[start, install, next_session]), \
+                patch.object(launch, 'interactive', return_value=True), patch.object(launch, 'confirm', return_value=True), \
+                patch('sys.stderr', io.StringIO()):
+            self.assertEqual(launch.run_session(launch.options(['us']), pair(), [], 'image'), 0)
+            next_session.execute.assert_called_once()
+
+    def test_no_automatic_downgrade_and_check_is_read_only(self):
+        for action, current in (('--check-update', None), ('--update', '2.12.0')):
+            holder = Mock()
+            holder.metadata.side_effect = [current, '2.11.0']
+            opts = launch.options(['us', action])
+            with patch.object(launch, 'Session', return_value=holder), patch('sys.stdout', io.StringIO()):
+                self.assertEqual(launch.run_session(opts, pair(), [], 'image'), 0)
+                holder.execute.assert_not_called()
+        cmd = session(['--check-update']).command()
+        self.assertIn('--volume=mb-cli-' + 'a' * 32 + '-dist:/opt/cli:ro', cmd)
+
+    def test_manual_update_uses_exact_signed_version(self):
+        holder = Mock()
+        holder.metadata.side_effect = ['2.1.123', '2.10.0']
+        holder.execute.return_value = 0
+        opts = launch.options(['uae', '--profile', 'fixture', '--update'])
+        with patch.object(launch, 'Session', return_value=holder), patch('sys.stdout', io.StringIO()), \
+                patch.object(launch, 'confirm') as ask:
+            self.assertEqual(launch.run_session(opts, pair('AE'), [], 'image'), 0)
+            ask.assert_not_called()
+            holder.execute.assert_called_once()
+            self.assertEqual(holder.opts, launch.Options('uae', 'fixture', 'install', ['2.10.0']))
+
+    def test_no_verified_release_skips_offer_only_for_installed_cli(self):
+        for current in (None, '2.1.123'):
+            holder = Mock()
+            holder.metadata.side_effect = [current, RuntimeError('invalid manifest')]
+            holder.execute.return_value = 0
+            opts = launch.options(['us'])
+            with patch.object(launch, 'Session', return_value=holder), patch('sys.stderr', io.StringIO()), \
+                    patch.object(launch, 'interactive', return_value=True), patch.object(launch, 'confirm') as ask:
+                if current:
+                    self.assertEqual(launch.run_session(opts, pair(), [], 'image'), 0)
+                    holder.execute.assert_called_once()
+                else:
+                    self.assertRaises(RuntimeError, launch.run_session, opts, pair(), [], 'image')
+                    holder.execute.assert_not_called()
+                ask.assert_not_called()
+
+    def test_decline_and_pipe_do_not_install(self):
+        for initial in (None, '2.5.0'):
+            for tty in (True, False):
+                holder = Mock()
+                holder.metadata.side_effect = [initial, '2.9.0']
+                holder.execute.return_value = 0
+                with patch.object(launch, 'Session', return_value=holder) as create, \
+                        patch.object(launch, 'interactive', return_value=tty), patch.object(launch, 'confirm', return_value=False) as prompt:
+                    if initial:
+                        self.assertEqual(launch.run_session(launch.options(['us']), pair(), [], 'image'), 0)
+                        holder.execute.assert_called_once()
+                    else:
+                        self.assertRaises(RuntimeError, launch.run_session, launch.options(['us']), pair(), [], 'image')
+                        holder.execute.assert_not_called()
+                    self.assertEqual(prompt.call_count, int(tty))
+                    self.assertEqual(holder.metadata.call_count, 2 if tty else 1)
+                    create.assert_called_once()
+
+
 class GuestTests(unittest.TestCase):
     def test_signature_fingerprint_and_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,10 +328,10 @@ class GuestTests(unittest.TestCase):
                 verified.return_value = valid
                 self.assertEqual(guest.verify_manifest(p, '2.1.354', 'linux-arm64'), digest)
                 self.assertRaises(ValueError, guest.verify_manifest, p, '2.1.355', 'linux-arm64')
-                verified.return_value = valid.replace(guest.PRIMARY, '0'*40)
+                verified.return_value = valid.replace(guest.PRIMARY, '0' * 40)
                 self.assertRaises(ValueError, guest.verify_manifest, p, '2.1.354', 'linux-arm64')
             guest.verify_binary(p / 'fixture', digest)
-            self.assertRaises(ValueError, guest.verify_binary, p / 'fixture', '0'*64)
+            self.assertRaises(ValueError, guest.verify_binary, p / 'fixture', '0' * 64)
 
     def test_bad_update_keeps_pin(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(guest, 'DIST', Path(tmp)), \
@@ -186,6 +342,57 @@ class GuestTests(unittest.TestCase):
             self.assertRaises(ValueError, guest.install, '2.1.354')
             self.assertEqual((Path(tmp) / 'version').read_text(), '2.1.300')
             self.assertFalse((Path(tmp) / '2.1.354').exists())
+
+    def test_bad_smoke_never_switches_pin(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(guest, 'DIST', Path(tmp)), \
+                patch.object(guest, 'target', return_value='linux-x64'), \
+                patch.object(guest, 'manifest', return_value=hashlib.sha256(b'demo').hexdigest()), \
+                patch.object(guest, 'fetch', side_effect=lambda _, file, *a:file.write_bytes(b'demo')), \
+                patch.object(guest, 'smoke', side_effect=RuntimeError('failure')):
+            pin = Path(tmp) / 'version'
+            pin.write_text('2.1.300')
+            self.assertRaises(RuntimeError, guest.install, '2.1.354')
+            self.assertEqual(pin.read_text(), '2.1.300')
+            self.assertFalse((Path(tmp) / '2.1.354').exists())
+
+    def test_install_after_successful_smoke_and_missing_binary(self):
+        def manifest(folder, release, arch):
+            for name in ('manifest.json', 'manifest.json.sig', 'key.asc'):
+                (folder / name).write_bytes(b'fixture')
+            return hashlib.sha256(b'demo').hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(guest, 'DIST', Path(tmp)), \
+                patch.object(guest, 'target', return_value='linux-x64'), \
+                patch.object(guest, 'manifest', side_effect=manifest), \
+                patch.object(guest, 'fetch', side_effect=lambda _, file, *a: file.write_bytes(b'demo')), \
+                patch.object(guest, 'check_launch') as check, patch.object(subprocess, 'check_output') as run, \
+                patch('sys.stdout', io.StringIO()):
+            pin = Path(tmp) / 'version'
+            pin.write_text('2.1.300')
+            self.assertIsNone(guest.installed())
+            run.return_value = b'2.1.353 (Claude Code)'
+            self.assertRaises(ValueError, guest.install, '2.1.354')
+            self.assertEqual(pin.read_text(), '2.1.300')
+            run.return_value = b'2.1.354 (Claude Code)'
+            guest.install('2.1.354')
+            self.assertEqual(guest.installed(), '2.1.354')
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(run.call_args.args[0][1:], ['--version'])
+            self.assertEqual(run.call_args.kwargs['env']['HOME'], run.call_args.kwargs['cwd'])
+
+    def test_offline_smoke_never_invokes_candidate(self):
+        with patch.object(guest, 'check_launch', side_effect=SystemExit('offline')), \
+                patch.object(subprocess, 'check_output') as execute:
+            self.assertRaises(SystemExit, guest.smoke, Path('fake'), '2.1.354')
+            execute.assert_not_called()
+
+    def test_signed_discovery_required_and_marker_validated(self):
+        for marker in ('2.1.354\n', '../../bad', 'evil'):
+            with patch.object(guest, 'target', return_value='linux-x64'), \
+                    patch.object(guest, 'fetch', side_effect=lambda _, file, *a:file.write_text(marker)), \
+                    patch.object(guest, 'manifest', side_effect=ValueError('signature')) as manifest:
+                self.assertRaises(ValueError, guest.latest)
+                self.assertEqual(manifest.call_count, int(marker.startswith('2.')))
 
     def test_always_explicit_https_proxy(self):
         with patch.object(subprocess, 'run') as run:

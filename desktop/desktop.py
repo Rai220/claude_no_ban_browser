@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import signal
@@ -20,7 +21,7 @@ DIRECT_CHECK = 'https://example.com/'
 TEST = sys.argv[1:2] == ['--network-test']
 os.umask(0o077)
 if __name__ == '__main__' and sys.platform == 'darwin':
-    os.environ['PATH'] = '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    os.environ['PATH'] = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
 for key in list(os.environ):
     if key.lower().endswith('_proxy') or key.startswith(('CONTAINER_', 'DOCKER_', 'PODMAN_')):
         os.environ.pop(key)
@@ -31,6 +32,7 @@ import transport
 import mac_home
 from companion import Companion
 import runtime
+import updates
 if sys.platform == 'darwin':
     from mac_tools import MacTools
 
@@ -70,6 +72,7 @@ class Desktop:
         self.pair = pair
         self.portable = portable
         self.test = test
+        self.validation = False
         self.share = portable.share if portable else mac_home.MacHome(pair, test=test)
         self.root = portable.root if portable else HERE
         tag = transport.identity(pair)
@@ -107,6 +110,26 @@ class Desktop:
         return self.run('curl', '-q', '--fail', '--silent', '--max-time', str(seconds),
                         '--proxy', 'http://127.0.0.1:17841', '--noproxy', '', url,
                         timeout=seconds + 5)
+
+    def prepare(self, offer, mode='launch'):
+        def smoke(root):
+            display = self.portable.for_test(self.pair) if self.portable else None
+            candidate = Desktop(self.pair, portable=display, test=True)
+            candidate.validation = True
+            candidate.name += '-' + candidate.tag[:8]
+            candidate.root = root
+            candidate.quit = self.quit
+            try:
+                candidate.start()
+            finally:
+                candidate.close()
+
+        data = self.portable.root if self.portable else DATA
+        root = updates.prepare(self.pair, data, self.root, offer, smoke, self.quit, say, mode=mode)
+        if root is None or self.quit.is_set():
+            return False
+        self.root = root
+        return True
 
     def start(self):
         self.tunnel = transport.Tunnel(self.pair, self.quit, self.online)
@@ -174,7 +197,7 @@ class Desktop:
             self.test_isolation()
         if self.quit.is_set():
             return
-        if not self.portable:
+        if not self.portable and not self.validation:
             self.start_mac_services()
         if self.quit.is_set():
             return
@@ -283,7 +306,8 @@ class Desktop:
         say('PASS protected route restored before application launch')
 
     def close(self):
-        self.quit.set()
+        if not self.validation:
+            self.quit.set()
         if self.tools:
             self.tools.close()
         if self.companion:
@@ -317,7 +341,7 @@ def choose(args):
         raise RuntimeError('Неверные параметры запуска.')
     profiles = transport.profiles()
     if not profiles:
-        raise RuntimeError('В minibrowser нет доступных SSH-профилей. Создайте профиль и проверьте подключение.')
+        raise RuntimeError(transport.SERVER_HINT)
     if len(profiles) == 1:
         return profiles[0]
     if TEST:
@@ -354,10 +378,24 @@ def main():
         return 1
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, lambda *_: d.quit.set())
+    replies = queue.Queue()
+
+    def offer(profile, release, current):
+        say('UPDATE ' + json.dumps(dict(profile=profile, version=release.version,
+                                        current=current, size=release.size)))
+        while not d.quit.is_set():
+            try:
+                return replies.get(timeout=.25) == 'install'
+            except queue.Empty:
+                pass
+        return False
+
     if not TEST:
         def lifetime():
             for line in sys.stdin:
-                if line.startswith('NEXT-HOME '):
+                if line.strip() in ('install', 'skip'):
+                    replies.put(line.strip())
+                elif line.startswith('NEXT-HOME '):
                     try:
                         mac_home.save_mode(d.pair, line.strip().split(' ', 1)[1])
                         say('NOTICE Режим доступа к файлам сохранён. Он изменится после перезапуска окна.')
@@ -370,7 +408,8 @@ def main():
             d.quit.set()
         threading.Thread(target=lifetime, daemon=True).start()
     try:
-        d.start()
+        if d.prepare(offer, 'test' if TEST else 'launch'):
+            d.start()
     except Exception as exc:
         if not d.quit.is_set():
             if TEST:

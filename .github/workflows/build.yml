@@ -54,6 +54,9 @@ jobs:
           python -IB cli/test_cli.py
           python -IB desktop/test_build_portable.py
           python -IB desktop/test_portable.py
+          python -IB desktop/test_download.py
+          python -IB desktop/test_updates.py
+          python -IB server/test_server.py
           python -B desktop/test_bridge.py
           python -IB desktop/portable.py --help
           python -IB cli/launch.py --help

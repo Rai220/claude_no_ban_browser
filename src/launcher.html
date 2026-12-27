@@ -25,7 +25,8 @@
   .flag { font-size:12px; color:var(--mut); font-weight:500; }
   .emoji { font-size:20px; line-height:1; }
   .acts { display:flex; gap:6px; flex:none; }
-  .empty { color:var(--mut); text-align:center; padding:60px 20px; line-height:1.6; }
+  .empty { color:var(--mut); text-align:center; padding:40px 20px; line-height:1.6; max-width:520px; margin:auto; }
+  .empty strong { color:var(--fg); }
   .err { color:var(--bad); }
   .okc { color:var(--ok); }
   #overlay { position:fixed; inset:0; background:rgba(0,0,0,.35); display:flex; align-items:center; justify-content:center; }
@@ -141,8 +142,12 @@ let profiles = [];
 function redraw() {
   const list = $("list");
   if (!profiles.length) {
-    list.replaceChildren(el("div", { class: "empty" }, "Профилей пока нет.", el("br"),
-      "Нужен SSH-сервер или прокси (SOCKS5 или HTTP)."));
+    list.replaceChildren(el("div", { class: "empty" },
+      el("strong", {}, "Нажмите «+ Новый профиль» и выберите SSH-сервер"),
+      el("p", {}, "Если сервера ещё нет, создайте VM в США или ОАЭ с публичным IP, Debian 12 или Ubuntu 24.04, 1 vCPU, 1 ГБ памяти и 10 ГБ диска."),
+      el("p", {}, "Разрешите SSH по ключу с вашего IP на TCP 22. Настройка пользователя ",
+        el("code", {}, "mb-tunnel"), " описана в ", el("code", {}, "server/README.md"), "."),
+      "Для браузера также подойдёт SOCKS5 или HTTP-прокси."));
   } else {
     list.replaceChildren(...profiles.map(card));
   }

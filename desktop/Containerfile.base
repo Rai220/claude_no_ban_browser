@@ -1,6 +1,6 @@
-FROM docker.io/library/debian:trixie-slim
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get -o Acquire::Retries=2 update && apt-get install -y --no-install-recommends \
+# Template for desktop/deps.py only. No remote FROM or networked apt.
+FROM scratch
+RUN apt-get install -y --no-install-recommends \
     ca-certificates curl python3 socat iproute2 procps dbus-x11 xauth x11-utils x11-xserver-utils xclip xdotool \
     tigervnc-standalone-server novnc openbox wmctrl fonts-noto-core fonts-noto-color-emoji fonts-liberation \
     libgtk-3-0t64 libnotify4 libnss3 xdg-utils libatspi2.0-0t64 libdrm2 libgbm1 libxcb-dri3-0 libsecret-1-0 \

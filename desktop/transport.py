@@ -13,6 +13,9 @@ import uuid
 from runtime import browser_binary, data_dir
 import sys
 
+SERVER_HINT = ('В minibrowser нужен SSH-профиль. Создайте VM в США или ОАЭ с публичным IP, '
+               'Ubuntu 24.04 или Debian 12+, 1 vCPU, 1 ГБ RAM, 10 ГБ диска. '
+               'Разрешите TCP 22, вход по ключу и AllowTcpForwarding local. См. server/README.md.')
 BROWSER = browser_binary()
 DATA = Path.home() / 'Library/Application Support/Claude US' if sys.platform == 'darwin' else data_dir()
 
@@ -50,7 +53,10 @@ def profiles():
 
 
 def load_pair(name, store_id=None):
-    for pair in profiles():
+    pairs = profiles()
+    if not pairs:
+        raise RuntimeError(SERVER_HINT)
+    for pair in pairs:
         if pair['profile'] == name and (store_id is None or store_id == pair['store_id']):
             return pair
     raise RuntimeError('Выбранный SSH-профиль изменён или недоступен. Откройте Claude US заново.')

@@ -1,7 +1,7 @@
 """Run Claude Code only inside a local rootless guest using one minibrowser SSH lease."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -16,7 +16,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'desktop')]
 import bridge
-from build import PIN
+import build
 from runtime import console_utf8, machine
 import transport
 
@@ -25,8 +25,14 @@ CLI = ['/usr/bin/python3', '-IB', '/opt/guest.py']
 CHECK = ['/usr/bin/python3', '-IB', '/opt/check.py']
 HELP = """claude_us | claude_uae
   [--profile NAME] --network-test
-  [--profile NAME] --install VERSION
-  [--profile NAME] [--project DIR | --project-ro DIR] [--] [Claude Code arguments]"""
+  [--profile NAME] --check-update | --update | --install VERSION
+  [--profile NAME] [--project DIR | --project-ro DIR] [--] [Claude Code arguments]
+
+В терминале запуск без флагов предложит установку или обновление через выбранный SSH.
+  --network-test      Проверить туннель и блокировку прямого доступа
+  --check-update      Показать установленную и доступную версии
+  --update            Установить последний выпуск или обновиться
+  --install VERSION   Выбрать точную версию, в том числе более раннюю"""
 
 
 @dataclass
@@ -60,11 +66,12 @@ def options(args: list[str]) -> Options:
                 raise ValueError('Выберите отдельный каталог проекта без запятых и кавычек.')
     if not re.fullmatch('[a-zA-Z0-9_][a-zA-Z0-9_-]{0,39}', profile):
         raise ValueError('Укажите корректное имя профиля minibrowser с точным регистром.')
-    if rest[:1] in (['--network-test'], ['--install']):
+    if rest and rest[0] in ('--network-test', '--install', '--update', '--check-update'):
         if project is not None:
             raise ValueError('Для теста или установки папка проекта не требуется.')
-        if rest == ['--network-test']:
-            return Options(preset, profile, 'test', [])
+        actions = {'--network-test': 'test', '--update': 'update', '--check-update': 'check'}
+        if len(rest) == 1 and rest[0] in actions:
+            return Options(preset, profile, actions[rest[0]], [])
         if len(rest) == 2 and rest[0] == '--install' and re.fullmatch(r'[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}', rest[1]):
             return Options(preset, profile, 'install', rest[1:])
         raise ValueError(HELP)
@@ -72,7 +79,12 @@ def options(args: list[str]) -> Options:
 
 
 def select_profile(opts):
-    pair = transport.load_pair(opts.profile)
+    try:
+        pair = transport.load_pair(opts.profile)
+    except RuntimeError as exc:
+        if str(exc) == build.SERVER_HINT:
+            raise
+        raise RuntimeError(f'{exc} Профиль «{opts.profile}». {build.SERVER_HINT}') from None
     country = PRESETS[opts.preset][1]
     if pair.get('country') != country:
         raise ValueError(f'Профиль {opts.profile} должен проверять страну {country}.')
@@ -81,13 +93,52 @@ def select_profile(opts):
     return pair
 
 
-def image_id():
-    if not PIN.is_file():
-        raise RuntimeError('Сначала соберите контейнер командой python3 -IB cli/build.py')
-    value = PIN.read_text(encoding='ascii').strip()
+def image_id(vm):
+    if not build.PIN.is_file():
+        return None
+    lines = build.PIN.read_text(encoding='ascii').splitlines()
+    if len(lines) != 2 or lines[1] != build.recipe_id():
+        return None
+    value = lines[0]
     if not re.fullmatch('[0-9a-f]{64}', value):
         raise RuntimeError('Не удалось прочитать ID локального образа.')
+    result = sp.run(vm + ['image', 'exists', value], stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                    stdin=sp.DEVNULL, timeout=15)
+    if result.returncode == 1:
+        return None
+    if result.returncode:
+        raise RuntimeError('Не удалось проверить наличие образа Podman.')
     return value
+
+
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+
+
+def confirm(question):
+    if not interactive():
+        return False
+    print(question + ' [да/Нет] ', end='', flush=True, file=sys.stderr)
+    try:
+        return input().strip().lower() in ('y', 'yes', 'д', 'да')
+    except EOFError:
+        return False
+
+
+def prepare_image(opts, pair, vm):
+    image = image_id(vm)
+    if image:
+        return image
+    if opts.mode == 'check':
+        raise RuntimeError(f'Нет актуального окружения. Для установки выполните claude_{opts.preset} --update.')
+    if opts.mode not in ('install', 'update') and not confirm(
+            f'Нет актуального окружения CLI. Скачать зависимости через SSH «{opts.profile}» и собрать его?'):
+        raise RuntimeError(f'Сборка отменена. Для установки выполните claude_{opts.preset} --update.')
+    return build.build(vm, pair)
+
+
+def newer(candidate, current):
+    return current is None or tuple(map(int, candidate.split('.'))) > tuple(map(int, current.split('.')))
 
 
 class Session:
@@ -113,7 +164,7 @@ class Session:
         else:
             cmd += ['--volume=' + self.key + '-home:/home/claude:U']
         if self.opts.mode != 'test':
-            mode = 'U' if self.opts.mode == 'install' else 'ro'
+            mode = 'U' if self.opts.mode in ('install', 'update') else 'ro'
             cmd += ['--volume=' + self.key + '-dist:/opt/cli:' + mode]
         if self.opts.project is not None:
             mode = 'ro' if self.opts.readonly else 'rw'
@@ -131,7 +182,7 @@ class Session:
         if self.opts.mode == 'run':
             expected['/home/claude'] = ('volume', self.key + '-home', True)
         if self.opts.mode != 'test':
-            expected['/opt/cli'] = ('volume', self.key + '-dist', self.opts.mode == 'install')
+            expected['/opt/cli'] = ('volume', self.key + '-dist', self.opts.mode in ('install', 'update'))
         if self.opts.project is not None:
             expected['/project'] = ('bind', str(self.opts.project), not self.opts.readonly)
         for mount in meta['Mounts']:
@@ -203,6 +254,21 @@ class Session:
         print('PASS: HTTPS через SSH, прямые IPv4/IPv6 закрыты, при потере SSH сеть недоступна, связь восстановлена.')
         return 0
 
+    def metadata(self, action):
+        self.tunnel.check()
+        if not self.online.is_set() or not self.link.is_alive() or self.container.poll() is not None:
+            raise RuntimeError('Туннель недоступен.')
+        result = sp.run(self.vm + ['exec', self.cid, *CLI, action],
+                        timeout=145, stdout=sp.PIPE, stderr=sp.DEVNULL, stdin=sp.DEVNULL)
+        if result.returncode:
+            raise RuntimeError('Не удалось проверить версию CLI и подпись Anthropic через SSH.')
+        value = result.stdout.decode('ascii').strip()
+        if action == 'current' and value == '-':
+            return None
+        if not re.fullmatch(r'[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}', value):
+            raise RuntimeError('Некорректный номер версии CLI.')
+        return value
+
     def execute(self):
         if self.opts.mode == 'test':
             return self.diagnostic()
@@ -244,19 +310,72 @@ class Session:
                 self.tunnel.stop()
 
 
+def run_session(opts, pair, vm, image, *, offer=True):
+    session = Session(opts, pair, vm, image)
+    try:
+        session.start()
+        if opts.mode in ('test', 'install'):
+            return session.execute()
+        current = session.metadata('current')
+        if opts.mode == 'run' and not offer:
+            if not current:
+                raise RuntimeError('После установки CLI недоступен.')
+            return session.execute()
+        manual = opts.mode in ('check', 'update')
+        if not manual and not interactive():
+            if current:
+                return session.execute()
+            raise RuntimeError(f'Claude Code не установлен. Выполните claude_{opts.preset} --update.')
+        try:
+            candidate = session.metadata('latest')
+        except (RuntimeError, sp.SubprocessError, OSError, UnicodeError):
+            if manual or current is None:
+                raise
+            print('Не удалось проверить обновление. Оставляю установленную версию.', file=sys.stderr)
+            return session.execute()
+        if manual:
+            print(f'Профиль «{opts.profile}». Установлено {current or "—"}, доступно {candidate}.')
+            if opts.mode == 'check' or not newer(candidate, current):
+                return 0
+        if opts.mode == 'run':
+            if not newer(candidate, current):
+                return session.execute()
+            action = f'Обновить Claude Code с {current} до {candidate}' if current else f'Установить Claude Code {candidate}'
+            if not confirm(f'{action} через SSH «{opts.profile}»?'):
+                if current:
+                    return session.execute()
+                raise RuntimeError('Установка отменена. Claude Code не запущен.')
+        elif opts.mode == 'update':
+            # This container already has a temporary home and writable release volume.
+            session.opts = replace(opts, mode='install', args=[candidate])
+            return session.execute()
+    finally:
+        session.close()
+
+    # Do not expose an existing account or project to a new binary during smoke.
+    install = Options(opts.preset, opts.profile, 'install', [candidate])
+    try:
+        code = run_session(install, pair, vm, image)
+    except (RuntimeError, OSError, sp.SubprocessError):
+        if not current:
+            raise
+        code = 1
+    if code:
+        if not current:
+            return code
+        print('Обновление не завершено. Повторно проверяю установленную версию.', file=sys.stderr)
+    return run_session(opts, pair, vm, image, offer=False)
+
+
 def main(args):
     if not args or args in (['--help'], ['-h']) or args[1:] == ['--launcher-help']:
         print(HELP)
         return 0
     opts = options(args)
     pair = select_profile(opts)
-    image = image_id()
-    session = Session(opts, pair, machine(), image)
-    try:
-        session.start()
-        return session.execute()
-    finally:
-        session.close()
+    vm = machine()
+    image = prepare_image(opts, pair, vm)
+    return run_session(opts, pair, vm, image)
 
 
 if __name__ == '__main__':

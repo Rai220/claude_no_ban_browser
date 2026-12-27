@@ -1,0 +1,6 @@
+# Template for desktop/deps.py only. No remote FROM or networked apt.
+FROM scratch
+RUN apt-get install -y --no-install-recommends \
+    ca-certificates curl git gpg gpgv iproute2 libstdc++6 python3 ripgrep tzdata && \
+    rm -rf /var/lib/apt/lists/* && useradd -m -u 1000 -s /bin/bash claude && \
+    install -d -o 1000 -g 1000 /opt/cli /project

@@ -23,6 +23,12 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         let timezone: String
         let access: String
     }
+    private struct Update: Decodable {
+        let profile: String
+        let version: String
+        let size: Int64
+        let current: String
+    }
     private var profiles: [Profile] = []
     private let picker = NSPopUpButton(frame: .zero)
     private let filePicker = NSPopUpButton(frame: .zero)
@@ -183,6 +189,32 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         try? input.fileHandleForWriting.write(contentsOf: Data((line + "\n").utf8))
     }
 
+    private func offerUpdate(_ json: String) {
+        guard page == nil, let update = try? JSONDecoder().decode(Update.self, from: Data(json.utf8)),
+              !update.profile.isEmpty, !update.version.isEmpty, update.size >= 0 else {
+            return fail("Не удалось прочитать сведения о загрузке Claude Desktop.")
+        }
+        let first = update.current.isEmpty
+        let size = update.size > 0 ? ByteCountFormatter.string(fromByteCount: update.size, countStyle: .file)
+            : "размер неизвестен"
+        let dialog = NSAlert()
+        dialog.messageText = first
+            ? "Скачать Claude Desktop \(update.version)?"
+            : "Обновить Claude Desktop с \(update.current) до \(update.version)?"
+        dialog.informativeText = "Загрузка через SSH-туннель профиля «\(update.profile)» (\(size)). "
+            + (first ? "Для первого запуска могут также понадобиться пакеты Debian. Они скачаются через тот же SSH-туннель."
+                     : "Если выбрать «Позже», запустится текущая версия.")
+        dialog.addButton(withTitle: first ? "Скачать через SSH" : "Обновить")
+        dialog.addButton(withTitle: first ? "Отмена" : "Позже").keyEquivalent = "\u{1b}"
+        spinner.stopAnimation(nil)
+        status.stringValue = first ? "Установка Claude Desktop" : "Доступно обновление Claude Desktop"
+        dialog.beginSheetModal(for: window) { result in
+            guard !self.quitting, !self.failed else { return }
+            self.spinner.startAnimation(nil)
+            self.send(result == .alertFirstButtonReturn ? "install" : "skip")
+        }
+    }
+
     @objc private func openProfile() {
         guard web != nil else { return }
         send("PROFILE")
@@ -258,6 +290,7 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                     if line.hasPrefix("STATUS ") { status.stringValue = String(line.dropFirst(7)) }
                     if line.hasPrefix("ERROR ") { fail(String(line.dropFirst(6))) }
                     if line.hasPrefix("CHOOSE ") { choose(String(line.dropFirst(7))) }
+                    if line.hasPrefix("UPDATE ") { offerUpdate(String(line.dropFirst(7))) }
                     if line.hasPrefix("MAC-HOME ") || line.hasPrefix("TOOLS ") || line.hasPrefix("SNAPSHOT ") || line.hasPrefix("CONFIRM ") || line.hasPrefix("PROFILE ") {
                         access?.handle(line)
                     }
@@ -266,9 +299,10 @@ final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
                         profileItem.title = "Открыть Claude в minibrowser · " + String(line.dropFirst(8))
                     }
                     if line.hasPrefix("ASK ") { ask(line) }
-                    if line.hasPrefix("NOTICE "), window.attachedSheet == nil {
+                    if line.hasPrefix("NOTICE ") {
                         let note = NSAlert()
-                        note.messageText = "minibrowser"
+                        note.alertStyle = .warning
+                        note.messageText = "Claude US"
                         note.informativeText = String(line.dropFirst(7))
                         note.beginSheetModal(for: window) { _ in }
                     }

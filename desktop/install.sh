@@ -32,7 +32,7 @@ def check_idle():
 
 def check_bundle(path):
     if path.is_symlink() or not path.is_dir():
-        raise SystemExit("Сначала выполните ./rebuild.sh с локальным пакетом Claude Desktop.")
+        raise SystemExit("Сначала выполните ./rebuild.sh.")
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", path], check=True)
     info = plistlib.loads((path / "Contents/Info.plist").read_bytes())
     expected = plistlib.loads(Path("Info.plist").read_bytes())

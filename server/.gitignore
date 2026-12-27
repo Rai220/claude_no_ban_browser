@@ -1,0 +1,6 @@
+*
+!.gitignore
+!README.md
+!setup.sh
+!check.py
+!test_server.py
