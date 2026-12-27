@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const MAGIC: &[u8; 4] = b"MBV1";
 const NONCE_LEN: usize = 24;
@@ -188,11 +189,16 @@ pub fn import_ssh_key(path: &Path) -> Result<String, String> {
     import_ssh_key_in(&dir(), path)
 }
 
-fn import_ssh_key_in(vault_dir: &Path, path: &Path) -> Result<String, String> {
+fn read_key_file(path: &Path) -> Result<String, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !text.contains("PRIVATE KEY-----") {
         return Err(format!("{} — не закрытый ключ SSH", path.display()));
     }
+    Ok(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
+}
+
+fn import_ssh_key_in(vault_dir: &Path, path: &Path) -> Result<String, String> {
+    let text = read_key_file(path)?;
     let base: String = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -200,20 +206,110 @@ fn import_ssh_key_in(vault_dir: &Path, path: &Path) -> Result<String, String> {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
         .collect();
+    store_ssh_key(vault_dir, &text, &base, path.display().to_string())
+}
+
+fn store_ssh_key(vault_dir: &Path, text: &str, base: &str, source: String) -> Result<String, String> {
     update_in(vault_dir, |d| {
-        if let Some((name, _)) = d.ssh_keys.iter().find(|(_, k)| k.private_key == text) {
+        // Один и тот же ключ может поступить из файла с CRLF и из формы с LF.
+        if let Some((name, _)) = d.ssh_keys.iter().find(|(_, k)| k.private_key.lines().eq(text.lines())) {
             return Ok(name.clone());
         }
-        let mut name = base.clone();
+        let mut name = base.to_owned();
         let mut i = 2;
         while d.ssh_keys.contains_key(&name) {
             name = format!("{base}-{i}");
             i += 1;
         }
-        let source = path.display().to_string();
-        d.ssh_keys.insert(name.clone(), SshKey { private_key: text, source });
+        d.ssh_keys.insert(name.clone(), SshKey { private_key: text.to_owned(), source });
         Ok(name)
     })
+}
+
+/// Текст из формы, не часть ProxySettings. В профиль передаётся только имя из import().
+pub struct PastedKey(String);
+
+impl PastedKey {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_in(text, &dir())
+    }
+
+    fn parse_in(text: &str, root: &Path) -> Result<Self, String> {
+        if text.len() > 64 * 1024 {
+            return Err("Закрытый ключ SSH должен быть не больше 64 КиБ.".into());
+        }
+        let text = text.trim().trim_start_matches('\u{feff}').trim().replace("\r\n", "\n");
+        let invalid = "Вставьте один закрытый ключ OpenSSH или PEM целиком, включая строки BEGIN и END.";
+        let (first, rest) = text.split_once('\n').ok_or(invalid)?;
+        let (body, last) = rest.rsplit_once('\n').ok_or(invalid)?;
+        let kind = first.strip_prefix("-----BEGIN ").and_then(|s| s.strip_suffix("-----")).ok_or(invalid)?;
+        if !matches!(
+            kind,
+            "OPENSSH PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY" | "DSA PRIVATE KEY"
+                | "PRIVATE KEY" | "ENCRYPTED PRIVATE KEY"
+        ) || last != format!("-----END {kind}-----")
+            || body.is_empty()
+            || body.lines().any(|s| {
+                !(s.starts_with("Proc-Type: ") || s.starts_with("DEK-Info: ")
+                    || s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))
+            })
+        {
+            return Err(invalid.into());
+        }
+
+        // ssh-keygen принимает закрытый ключ из файла. Блокировка префикса
+        // защищает его от cleanup_orphans, пока проверка не завершена.
+        let key = Self(text + "\n");
+        let folder = root.join("tunnels");
+        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(folder.join("verify.lock")).map_err(|e| e.to_string())?;
+        crate::flock::shared(&lock).map_err(|e| e.to_string())?;
+        let tmp = key.temporary(&folder, "verify")?;
+        let status = keygen()
+            .arg("-lf")
+            .arg(&tmp.0[0])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|_| "Не удалось запустить ssh-keygen. Проверьте установку OpenSSH Client.")?;
+        if !status.success() {
+            return Err("OpenSSH не распознал закрытый ключ. Проверьте формат и полноту текста.".into());
+        }
+        Ok(key)
+    }
+
+    pub fn import(&self) -> Result<String, String> {
+        self.import_in(&dir())
+    }
+
+    fn import_in(&self, root: &Path) -> Result<String, String> {
+        // Имя ключа входит в tunnel_id. Старый туннель может пережить
+        // удаление ключа из vault при редактировании профиля.
+        let name = format!("pasted-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        store_ssh_key(root, &self.0, &name, "Вставлен вручную".into())
+    }
+
+    /// Вызывается под блокировкой префикса. Файл удаляется при Drop KeyFiles.
+    pub fn temporary(&self, dir: &Path, prefix: &str) -> Result<KeyFiles, String> {
+        let path = dir.join(format!("{prefix}.{}.key", uuid::Uuid::new_v4().simple()));
+        write_private(&path, self.0.as_bytes())?;
+        Ok(KeyFiles(vec![path]))
+    }
+}
+
+#[cfg(not(windows))]
+fn keygen() -> Command {
+    Command::new("/usr/bin/ssh-keygen")
+}
+
+#[cfg(windows)]
+fn keygen() -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(crate::win::ssh_path().with_file_name("ssh-keygen.exe"));
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    cmd
 }
 
 /// Удаляет ключи, на которые не ссылается ни один профиль.
@@ -229,27 +325,38 @@ pub fn forget_unused_keys(used: &[String]) -> Result<(), String> {
 pub struct KeyFiles(pub Vec<PathBuf>);
 
 impl KeyFiles {
-    pub fn write(names: &[String], dir: &Path, prefix: &str) -> Result<KeyFiles, String> {
-        if names.is_empty() {
-            return Ok(KeyFiles(Vec::new()));
+    pub fn for_ssh(proxy: &crate::proxy::ProxySettings, dir: &Path, prefix: &str) -> Result<Self, String> {
+        if !proxy.vault_keys.is_empty() {
+            return Self::write_from(read()?, &proxy.vault_keys, dir, prefix);
         }
-        Self::write_from(read()?, names, dir, prefix)
+        // У исходного файла Windows может быть любой ACL. OpenSSH получает
+        // приватную копию, даже при проверке до импорта или с --ssh-key.
+        let mut files = KeyFiles(Vec::new());
+        if cfg!(windows) && let Some(path) = &proxy.key {
+            files.stage(dir, prefix, &read_key_file(Path::new(path))?)?;
+        }
+        Ok(files)
+    }
+
+    fn stage(&mut self, dir: &Path, prefix: &str, key: &str) -> Result<(), String> {
+        let path = dir.join(format!("{prefix}.{}.key", self.0.len()));
+        let mut text = key.replace("\r\n", "\n");
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        write_private(&path, text.as_bytes())?;
+        self.0.push(path);
+        Ok(())
     }
 
     fn write_from(data: Data, names: &[String], dir: &Path, prefix: &str) -> Result<KeyFiles, String> {
         let mut files = KeyFiles(Vec::new());
-        for (i, name) in names.iter().enumerate() {
+        for name in names {
             let key = data
                 .ssh_keys
                 .get(name)
                 .ok_or_else(|| format!("ключа «{name}» нет в хранилище браузера"))?;
-            let path = dir.join(format!("{prefix}.{i}.key"));
-            let mut text = key.private_key.clone();
-            if !text.ends_with('\n') {
-                text.push('\n'); // ssh не принимает ключ без перевода строки в конце
-            }
-            write_private(&path, text.as_bytes())?;
-            files.0.push(path);
+            files.stage(dir, prefix, &key.private_key)?;
         }
         Ok(files)
     }
@@ -312,6 +419,78 @@ mod tests {
         let _ = fs::remove_dir_all(d);
     }
 
+    #[test]
+    fn pasted_key_rejects_non_private_and_damaged_text_without_echo_or_storage() {
+        let d = tmp("reject");
+        let body = "REDACTED";
+        let block = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n-----END OPENSSH PRIVATE KEY-----");
+        for input in [
+            String::new(), "  \r\n ".into(), format!("ssh-ed25519 {body} test"), block.clone(),
+            format!("{block}\n{block}"), block.replace("END OPENSSH", "END EC"),
+            format!("{block}\ntrailing"), format!("{block}{}", " ".repeat(64 * 1024)),
+        ] {
+            let error = PastedKey::parse_in(&input, &d).err().expect("invalid input");
+            assert!(!error.contains(body));
+        }
+        assert!(!key_path(&d).exists() && !data_path(&d).exists());
+        assert!(fs::read_dir(d.join("tunnels")).unwrap().all(|e| e.unwrap().file_name() == "verify.lock"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn pasted_key_checks_privately_and_imports_only_on_save() {
+        let d = tmp("paste");
+        fs::create_dir_all(&d).unwrap();
+        let key = d.join("id_test");
+        let created = keygen().args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+            .arg(&key).status();
+        if matches!(&created, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            fs::remove_dir_all(d).unwrap();
+            return;
+        }
+        assert!(created.unwrap().success());
+        let original = fs::read_to_string(&key).unwrap();
+        let win = format!(" \r\n{}\t ", original.trim_end().replace('\n', "\r\n"));
+        let vault = d.join("vault");
+        let pasted = PastedKey::parse_in(&win, &vault).unwrap();
+        assert!(PastedKey::parse_in(&format!("{original}{original}"), &vault).is_err());
+        assert!(PastedKey::parse_in(&fs::read_to_string(key.with_extension("pub")).unwrap(), &vault).is_err());
+
+        let a = pasted.temporary(&d, "tun").unwrap();
+        let b = pasted.temporary(&d, "tun").unwrap();
+        let path = a.0[0].clone();
+        assert_ne!(path, b.0[0]);
+        assert!(fs::read_to_string(&path).unwrap() == original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        drop(a);
+        assert!(!path.exists() && b.0[0].exists());
+        drop(b);
+        assert!(!key_path(&vault).exists() && !data_path(&vault).exists());
+
+        let name = pasted.import_in(&vault).unwrap();
+        assert!(name.starts_with("pasted-"));
+        assert_eq!(pasted.import_in(&vault).unwrap(), name);
+        fs::write(&key, original.trim_end().replace('\n', "\r\n")).unwrap();
+        assert_eq!(import_ssh_key_in(&vault, &key).unwrap(), name);
+        let stored = read_in(&vault).unwrap();
+        assert_eq!(stored.ssh_keys.len(), 1);
+        assert!(stored.ssh_keys[&name].private_key == original);
+        assert_eq!(stored.ssh_keys[&name].source, "Вставлен вручную");
+
+        let from_file = d.join("from-file");
+        let file_name = import_ssh_key_in(&from_file, &key).unwrap();
+        assert_eq!(pasted.import_in(&from_file).unwrap(), file_name);
+        let files = KeyFiles::write_from(read_in(&from_file).unwrap(), &[file_name], &d, "file").unwrap();
+        assert!(fs::read_to_string(&files.0[0]).unwrap() == original);
+        drop(files);
+        assert!(!String::from_utf8_lossy(&fs::read(data_path(&vault)).unwrap()).contains("BEGIN OPENSSH"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
     /// Ключ из хранилища доходит до ssh в рабочем виде: импорт → временный файл 0600,
     /// который понимает ssh-keygen; файл исчезает после использования.
     #[test]
@@ -354,4 +533,32 @@ mod tests {
         );
         let _ = fs::remove_dir_all(d);
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_ssh_accepts_private_copy_of_readable_key_without_changing_source_acl() {
+    use crate::profile::{base_dir, tests::Home};
+    let _home = Home::new();
+    let dir = base_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("sample key");
+    assert!(keygen().args(["-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f"])
+            .arg(&src).status().unwrap().success());
+    // Grant read access only to a disposable, unregistered fixture.
+    assert!(Command::new("icacls").arg(&src).args(["/grant", "*S-1-1-0:R"])
+            .output().unwrap().status.success());
+    let acl = || Command::new("icacls").arg(&src).output().unwrap().stdout;
+    let before = acl();
+    let mut proxy = crate::proxy::ProxySettings::parse("ssh://user@example.test").unwrap();
+    proxy.key = Some(src.to_str().unwrap().to_string());
+    proxy.require().unwrap();
+    let staged = KeyFiles::for_ssh(&proxy, &dir, "probe").unwrap();
+    let key = staged.0[0].clone();
+    assert_ne!(src, key);
+    assert!(fs::read(&key).unwrap() == fs::read(&src).unwrap());
+    assert!(keygen().args(["-y", "-f"]).arg(&key).stdin(Stdio::null())
+            .output().unwrap().status.success());
+    drop(staged);
+    assert!(!key.exists() && acl() == before);
 }

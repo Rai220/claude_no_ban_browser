@@ -29,6 +29,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           python3 scripts/test_release.py
           python3 -B desktop/test_companion.py
+          node scripts/test_launcher.js
 
   portable:
     name: CLI + Desktop · ${{ matrix.os }}

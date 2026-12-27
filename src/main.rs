@@ -18,6 +18,7 @@ mod flock;
 mod geoip;
 mod macos;
 mod identity;
+mod key_picker;
 mod launcher;
 mod menu;
 mod passwords;

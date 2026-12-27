@@ -149,10 +149,13 @@ impl ProxySettings {
         {
             return Err("интерфейс: имя вида en0".into());
         }
-        if let Some(k) = &self.key
-            && !std::path::Path::new(k).is_file()
-        {
-            return Err(format!("файл ключа не найден: {k}"));
+        if let Some(k) = &self.key {
+            if k.contains("PRIVATE KEY-----") || k.contains(['\n', '\r']) {
+                return Err("Для текста ключа выберите «Вставить ключ».".into());
+            }
+            if !std::path::Path::new(k).is_file() {
+                return Err(format!("файл ключа не найден: {k}"));
+            }
         }
         Ok(())
     }

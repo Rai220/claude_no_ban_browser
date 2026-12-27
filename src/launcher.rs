@@ -17,7 +17,6 @@ use wry::{NewWindowResponse, WebView, WebViewBuilder};
 
 const HTML: &str = include_str!("launcher.html");
 
-#[derive(Debug)]
 enum Ev {
     Ipc(String),
     CheckDone { token: u64, result: Result<String, String> },
@@ -32,6 +31,21 @@ struct Launcher {
 
 fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("неверные данные: {e}"))
+}
+
+/// Текст ключа существует только в сообщениях «Проверить» и «Сохранить».
+/// ProxySettings сериализуется в profile.json и никогда не получает этот текст.
+fn submitted_proxy(msg: &Value) -> Result<(ProxySettings, Option<vault::PastedKey>), String> {
+    let proxy = parse::<ProxySettings>(&msg["proxy"])?.normalized();
+    proxy.require()?;
+    let key = match msg.get("keyText") {
+        None => None,
+        Some(Value::String(text)) if proxy.is_ssh() && proxy.key.is_none() && proxy.vault_keys.is_empty() => {
+            Some(vault::PastedKey::parse(text)?)
+        }
+        _ => return Err("Выберите один способ ввода ключа SSH.".into()),
+    };
+    Ok((proxy, key))
 }
 
 impl Launcher {
@@ -66,7 +80,7 @@ impl Launcher {
         self.ui(format!("ui.render({})", js(profiles)));
     }
 
-    fn on_ipc(&mut self, body: &str) {
+    fn on_ipc(&mut self, body: &str, window: &tao::window::Window) {
         let Ok(msg) = serde_json::from_str::<Value>(body) else { return };
         let name = msg["name"].as_str().unwrap_or("").to_string();
         match msg["cmd"].as_str().unwrap_or("") {
@@ -86,7 +100,7 @@ impl Launcher {
                 Ok(false) => self.toast(&format!("Профиль «{name}» открывается…"), false),
                 Err(e) => self.toast(&e, true),
             },
-            "save" => match self.save(&msg) {
+            "save" => match Self::save(&msg) {
                 Ok(()) => {
                     self.ui("ui.closeForm()".into());
                     let note = if Profile::is_running(&name) { " — применится при следующем открытии окна" } else { "" };
@@ -101,7 +115,14 @@ impl Launcher {
                 }
                 self.render();
             }
-            "check" => self.check(&msg),
+            "chooseKey" => {
+                let Some(token) = msg["token"].as_u64() else { return };
+                match crate::key_picker::choose(window) {
+                    Ok(path) => self.ui(format!("ui.keyChosen({token}, {})", js(path))),
+                    Err(e) => self.ui(format!("ui.keyChosen({token}, null, {})", js(e))),
+                }
+            }
+            "check" => self.check(msg),
             "resolve" => self.resolve(&msg),
             _ => {}
         }
@@ -123,30 +144,42 @@ impl Launcher {
         Ok(false)
     }
 
-    fn save(&self, msg: &Value) -> Result<(), String> {
+    fn save(msg: &Value) -> Result<(), String> {
         let name = msg["name"].as_str().unwrap_or("").trim().to_string();
-        let mut proxy: ProxySettings = parse::<ProxySettings>(&msg["proxy"])?.normalized();
-        proxy.require()?;
-        if proxy.is_ssh() {
+        crate::profile::validate_name(&name)?;
+        // identity: объект — задать, null — без подмены, "keep" — оставить как есть.
+        let keep = msg["identity"].as_str() == Some("keep");
+        let identity: Option<Identity> = if keep { None } else { parse(&msg["identity"])? };
+        if let Some(i) = &identity {
+            i.validate()?;
+        }
+        let existing = if msg["mode"] == "create" {
+            if Profile::exists(&name) {
+                return Err(format!("Профиль «{name}» уже существует."));
+            }
+            None
+        } else {
+            Some(Profile::load(&name)?)
+        };
+        let (mut proxy, pasted) = submitted_proxy(msg)?;
+        if let Some(key) = pasted {
+            proxy.vault_keys = vec![key.import()?];
+        } else if proxy.is_ssh() {
             proxy = store_ssh_keys(proxy)?;
         } else {
             proxy.vault_keys.clear();
         }
-        // identity: объект — задать, null — без подмены, "keep" — оставить как есть.
-        let keep = msg["identity"].as_str() == Some("keep");
-        let identity: Option<Identity> = if keep { None } else { parse(&msg["identity"])? };
-        if msg["mode"] == "create" {
-            Profile::create(&name, proxy, identity)?;
-        } else {
-            let mut p = Profile::load(&name)?;
+        let result = if let Some(mut p) = existing {
             p.proxy = proxy;
             if !keep {
                 p.identity = identity;
             }
-            p.save()?;
-        }
+            p.save()
+        } else {
+            Profile::create(&name, proxy, identity).map(|_| ())
+        };
         forget_unused_keys();
-        Ok(())
+        result
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
@@ -180,24 +213,24 @@ impl Launcher {
     }
 
     /// Проверка прокси из формы: доступность + внешний IP и страна (в фоне).
-    fn check(&self, msg: &Value) {
+    fn check(&self, msg: Value) {
         let token = msg["token"].as_u64().unwrap_or(0);
-        let proxy: Result<ProxySettings, String> =
-            parse::<ProxySettings>(&msg["proxy"]).map(ProxySettings::normalized);
         let country = msg["country"].as_str().map(str::to_string).filter(|c| !c.is_empty());
         let ev = self.events.clone();
         std::thread::spawn(move || {
-            let result = proxy.and_then(|p| {
-                p.require()?;
+            let proxy = submitted_proxy(&msg);
+            drop(msg);
+            let result = proxy.and_then(|(p, key)| {
                 // Для SSH поднимаем (или переиспользуем) туннель на время проверки.
-                let tunnel = if p.is_ssh() { Some(Tunnel::acquire(&p)?) } else { None };
-                let via = match &tunnel {
-                    Some(t) => ProxySettings::local_socks(t.port),
-                    None => {
-                        p.check()?;
-                        p.clone()
-                    }
+                let tunnel = if let Some(key) = key {
+                    Some(Tunnel::check_key(&p, &key)?)
+                } else if p.is_ssh() {
+                    Some(Tunnel::acquire(&p)?)
+                } else {
+                    p.check()?;
+                    None
                 };
+                let via = tunnel.as_ref().map(|t| ProxySettings::local_socks(t.port)).unwrap_or(p);
                 let info = geoip::lookup(&via);
                 drop(tunnel); // ssh гаснет, если им не пользуются открытые окна
                 let info = info?;
@@ -220,6 +253,7 @@ impl Launcher {
     /// Подсказка в форме: какой Host из ~/.ssh/config, пользователь и ключ будут использованы.
     fn resolve(&self, msg: &Value) {
         let token = msg["token"].as_u64().unwrap_or(0);
+        let pasted = msg["pasted"].as_bool().unwrap_or(false);
         let Ok(p) = parse::<ProxySettings>(&msg["proxy"]).map(ProxySettings::normalized) else { return };
         let ev = self.events.clone();
         std::thread::spawn(move || {
@@ -234,7 +268,9 @@ impl Launcher {
                             Some(a) => format!("Host «{a}» из ~/.ssh/config: "),
                             None => String::new(),
                         };
-                        let key = if !p.vault_keys.is_empty() {
+                        let key = if pasted {
+                            "вставленный ключ".to_string()
+                        } else if !p.vault_keys.is_empty() {
                             format!("ключ в хранилище браузера: {}", p.vault_keys.join(", "))
                         } else if keys.is_empty() {
                             "ключ: ssh-agent / стандартные".to_string()
@@ -383,7 +419,7 @@ pub fn run() -> ! {
         *control_flow = ControlFlow::Wait;
         let _keep = (&menu, &window);
         match event {
-            Event::UserEvent(Ev::Ipc(body)) => app.on_ipc(&body),
+            Event::UserEvent(Ev::Ipc(body)) => app.on_ipc(&body, &window),
             Event::UserEvent(Ev::Tick) => app.render(),
             Event::UserEvent(Ev::CheckDone { token, result }) => {
                 let (ok, text) = match result {
@@ -401,4 +437,59 @@ pub fn run() -> ! {
             _ => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{base_dir, tests::Home};
+    use std::fs;
+
+    #[test]
+    fn pasted_key_stays_out_of_profile_and_errors() {
+        let _home = Home::new();
+        let dir = base_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("temporary");
+        let generated = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f"])
+            .arg(&file)
+            .status();
+        if matches!(&generated, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return;
+        }
+        assert!(generated.unwrap().success());
+        let key = fs::read_to_string(&file).unwrap();
+        let mut msg = json!({
+            "proxy":{"kind":"ssh","host":"example.test","user":"test","port":22},
+            "mode":"create","name":"demo","identity":null,"keyText":key
+        });
+        let (proxy, pasted) = submitted_proxy(&msg).unwrap();
+        assert!(pasted.is_some() && proxy.key.is_none() && proxy.vault_keys.is_empty());
+        assert!(!dir.join("vault.bin").exists());
+        Launcher::save(&msg).unwrap();
+        let profile = Profile::load("demo").unwrap();
+        assert!(profile.proxy.key.is_none());
+        assert_eq!(profile.proxy.vault_keys.len(), 1);
+        let path = profile.dir().join("profile.json");
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(!contents.contains("keyText") && !contents.contains("PRIVATE KEY"));
+        assert!(!contents.contains(key.lines().nth(1).unwrap()));
+
+        msg["mode"] = json!("edit");
+        msg["keyText"] = json!("not-a-private-key");
+        assert!(!Launcher::save(&msg).unwrap_err().contains("not-a-private-key"));
+        assert!(fs::read_to_string(&path).unwrap() == contents);
+        msg["keyText"] = json!(key);
+        msg["proxy"]["key"] = json!(file);
+        assert!(Launcher::save(&msg).is_err());
+        msg.as_object_mut().unwrap().remove("keyText");
+        Launcher::save(&msg).unwrap();
+        assert_eq!(Profile::load("demo").unwrap().proxy.vault_keys, profile.proxy.vault_keys);
+        msg["proxy"]["key"] = json!(key);
+        let error = Launcher::save(&msg).unwrap_err();
+        assert!(!error.contains("PRIVATE KEY"));
+        assert!(fs::read_dir(dir.join("tunnels")).unwrap()
+            .all(|f| f.unwrap().path().extension().is_none_or(|ext| ext != "key")));
+    }
 }

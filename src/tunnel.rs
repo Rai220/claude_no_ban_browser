@@ -332,15 +332,30 @@ impl Tunnel {
     }
 
     pub fn acquire_until(settings: &ProxySettings, cancelled: &dyn Fn() -> bool) -> Result<Tunnel, String> {
+        Self::acquire_inner(settings, cancelled, None)
+    }
+
+    /// Для проверки только что введённого ключа нужен отдельный вход по SSH.
+    pub fn check_key(settings: &ProxySettings, key: &crate::vault::PastedKey) -> Result<Tunnel, String> {
+        Self::acquire_inner(settings, &|| false, Some(key))
+    }
+
+    fn acquire_inner(
+        settings: &ProxySettings, cancelled: &dyn Fn() -> bool, check_key: Option<&crate::vault::PastedKey>,
+    ) -> Result<Tunnel, String> {
         let settings = settings.clone().normalized();
         settings.require()?;
         let resolved = resolve(&settings)?;
-        let id = tunnel_id(&settings);
+        let id = if check_key.is_some() {
+            uuid::Uuid::new_v4().simple().to_string()
+        } else {
+            tunnel_id(&settings)
+        };
         let mut t = Tunnel { port: 0, resolved, settings, id, users: None, child: None };
         fs::create_dir_all(tunnels_dir()).map_err(|e| e.to_string())?;
         let users = open_rw(&tunnels_dir().join(format!("{}.users", t.id)))?;
         with_connection_lock(&t.id.clone(), cancelled, || {
-            t.connect_locked(cancelled)?;
+            t.connect_locked(cancelled, check_key)?;
             // Отмечаемся как пользователь туннеля — под той же блокировкой, чтобы
             // закрывающееся окно не погасило только что переиспользованный ssh.
             // Общая блокировка файла снимется ОС и при падении процесса.
@@ -367,7 +382,9 @@ impl Tunnel {
     }
 
     /// Вызывается под глобальной блокировкой: переиспользовать или запустить ssh.
-    fn connect_locked(&mut self, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    fn connect_locked(
+        &mut self, cancelled: &dyn Fn() -> bool, check_key: Option<&crate::vault::PastedKey>,
+    ) -> Result<(), String> {
         let prev = read_state(&self.id);
         if let Some(s) = &prev
             && is_ssh_process(s.pid)
@@ -386,7 +403,10 @@ impl Tunnel {
         let port = free_port(prev.map(|s| s.port))?;
         let log = tunnels_dir().join(format!("{}.log", self.id));
         // Ключи из хранилища — во временных файлах только до окончания входа.
-        let vault_files = crate::vault::KeyFiles::write(&self.settings.vault_keys, &tunnels_dir(), &self.id)?;
+        let vault_files = match check_key {
+            Some(key) => key.temporary(&tunnels_dir(), &self.id)?,
+            None => crate::vault::KeyFiles::for_ssh(&self.settings, &tunnels_dir(), &self.id)?,
+        };
         let keys: Vec<String> = if vault_files.0.is_empty() {
             self.settings.key.iter().cloned().collect()
         } else {
@@ -480,7 +500,7 @@ impl Tunnel {
 
     pub fn ensure_until(&mut self, cancelled: &dyn Fn() -> bool) -> Result<u16, String> {
         if self.active_pid().is_none() {
-            with_connection_lock(&self.id.clone(), cancelled, || self.connect_locked(cancelled))?;
+            with_connection_lock(&self.id.clone(), cancelled, || self.connect_locked(cancelled, None))?;
         }
         Ok(self.port)
     }

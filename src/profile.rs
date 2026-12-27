@@ -393,15 +393,15 @@ fn write_json<T: Serialize + ?Sized>(path: &Path, v: &T) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::passwords::{Credential, PasswordStore};
     use crate::proxy::ProxyKind;
 
-    struct Home(PathBuf);
+    pub(crate) struct Home(PathBuf);
 
     impl Home {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let dir = std::env::temp_dir().join(format!("mb-test-{}", uuid::Uuid::new_v4()));
             TEST_HOME.set(Some(dir.clone()));
             Self(dir)

@@ -1,0 +1,184 @@
+#!/usr/bin/env node
+// Exercise the actual profile form with a local DOM fixture and a recording IPC endpoint.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const html = fs.readFileSync(path.join(__dirname, "../src/launcher.html"), "utf8");
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+const marker = Buffer.from("synthetic test input").toString("base64");
+const pasted = ["-----BEGIN OPENSSH PRIVATE KEY-----", marker, "-----END OPENSSH PRIVATE KEY-----"].join("\n");
+const existing = {name: "Old", country: "US", proxy: {
+  kind: "ssh", host: "example.test", user: "demo", port: 22, vault_keys: ["saved"],
+}};
+
+function test(isMac) {
+  const sent = [], timers = new Set();
+  const flush = () => { for (const fn of [...timers]) if (timers.delete(fn)) fn(); };
+  class Node {
+    constructor(tag, id) {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.style = {};
+      this.value = this.textContent = "";
+      this.classList = {add() {}, remove() {}, toggle() {}};
+    }
+    addEventListener(event, fn) {
+      const prop = "on" + event, old = this[prop];
+      this[prop] = e => { old?.(e); fn(e); };
+    }
+    setAttribute(name, value) { this[name] = String(value); }
+    replaceChildren() { this.value = ""; }
+    append(child) { if (this.tagName === "SELECT" && !this.value) this.value = child.value; }
+    focus() { document.activeElement = this; }
+    click() { if (!this.disabled) this.onclick({target: this}); }
+    input(value) { this.value = value; this.oninput?.({target: this}); }
+  }
+  const document = new Node("document");
+  const tags = [...html.matchAll(/<(\w+)\b[^>]*\bid="([^"]+)"[^>]*>/g)];
+  const nodes = Object.fromEntries(tags.map(([, tag, id]) => [id, new Node(tag, id)]));
+  document.createElement = tag => new Node(tag);
+  document.createTextNode = text => text;
+  document.getElementById = id => nodes[id];
+  document.querySelectorAll = cls => tags.filter(([s]) => s.match(/class="([^"]*)"/)?.[1]
+    .split(" ").includes(cls.slice(1))).map(([, , id]) => nodes[id]);
+  const ctx = vm.createContext({
+    Node, document, ipc: {postMessage: json => sent.push(JSON.parse(json))},
+    setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+  });
+  ctx.window = ctx;
+  vm.runInContext(script.replace("window.isMac = true", "window.isMac = " + isMac), ctx);
+  const {ui, openForm} = ctx;
+  ui.setPresets([{name: "US", identity: {country: "US"}}]);
+  const {fKeyText, fKey, fHost, fKind, fChooseKey, fKeyFile, fKeyPaste, fSave, fCancel, fCheck} = nodes;
+  assert.equal(fKeyText?.tagName, "TEXTAREA", "missing key input");
+  const [textarea] = tags.find(([, , id]) => id === "fKeyText");
+  assert.match(textarea, /spellcheck="false"/);
+  assert.match(textarea, /autocomplete="off"/);
+  function action(button, command) {
+    const index = sent.length;
+    button.click();
+    assert.equal(sent[index]?.cmd, command);
+    return sent[index];
+  }
+  const edit = () => openForm("edit", existing);
+  const paste = () => { fKeyPaste.click(); fKeyText.input(pasted); };
+  const choose = () => {
+    const {token} = action(fChooseKey, "chooseKey");
+    assert.ok(Number.isInteger(token));
+    return token;
+  };
+
+  // No replacement when editing an existing profile.
+  edit();
+  assert.equal(fKeyText.value, "");
+  assert.deepEqual(action(fSave, "save").proxy.vault_keys, ["saved"]);
+  ui.closeForm();
+
+  // A native file chooser returns a full Unicode path, or null on cancellation.
+  edit();
+  const file = isMac ? "/Users/test/.ssh/мои ключи/id" : "C:\\Users\\Тест\\Мои ключи\\id";
+  ui.keyChosen(choose(), file);
+  assert.equal(fKey.value, file);
+  ui.keyChosen(choose(), null);
+  assert.equal(fKey.value, file);
+  const selected = action(fSave, "save");
+  assert.equal(selected.proxy.key, file);
+  assert.deepEqual(selected.proxy.vault_keys, []);
+  assert.ok(!selected.keyText);
+  ui.closeForm();
+
+  // A response to the previous dialog cannot change a new profile.
+  edit();
+  const stale = choose();
+  fCancel.click();
+  nodes.add.click();
+  ui.keyChosen(stale, file);
+  assert.equal(fKey.value, "");
+  nodes.fName.input("New");
+  fHost.input("example.test");
+  fKey.input(file);
+  paste();
+  fHost.input("changed.test");
+  fKeyText.focus();
+  const beforeEnter = sent.length;
+  document.onkeydown({key: "Enter", target: fKeyText});
+  assert.equal(sent.length, beforeEnter, "Enter in a key must not submit the form");
+  flush();
+  assert.ok(!sent.some(m => JSON.stringify(m).includes(marker)), "typing and resolution must not send a key");
+  const check = action(fCheck, "check");
+  ui.checkResult(check.token, true, "OK");
+  const save = action(fSave, "save");
+  for (const msg of [check, save]) {
+    assert.equal(msg.keyText.trim(), pasted);
+    assert.ok(!msg.proxy.key);
+    assert.deepEqual(msg.proxy.vault_keys, []);
+    assert.ok(!JSON.stringify(msg.proxy).includes(marker));
+  }
+  ui.closeForm();
+  assert.equal(fKeyText.value, "");
+
+  // Replacing an existing key must exclude all earlier key references.
+  edit();
+  paste();
+  const replacement = action(fSave, "save");
+  assert.deepEqual(replacement.proxy.vault_keys, []);
+  assert.equal(replacement.keyText.trim(), pasted);
+  ui.closeForm();
+
+  // Pasting a full key into the path input must preserve newlines and never resolve it as a file.
+  edit();
+  let prevented = false;
+  fKey.onpaste({
+    clipboardData: {getData: type => type === "text/plain" ? pasted : ""},
+    preventDefault() { prevented = true; },
+  });
+  assert.ok(prevented);
+  assert.equal(fKey.value, "");
+  assert.equal(fKeyText.value, pasted);
+  flush();
+  const hint = sent.at(-1);
+  assert.equal(hint.cmd, "resolve");
+  assert.ok(!hint.proxy.key && !hint.keyText);
+  assert.deepEqual(hint.proxy.vault_keys, []);
+  assert.equal(action(fSave, "save").keyText, pasted);
+  ui.closeForm();
+
+  // Some WebViews only deliver input, after stripping line breaks from a single-line path.
+  edit();
+  fKey.input(pasted.replaceAll("\n", ""));
+  assert.equal(fKey.value, "");
+  assert.equal(fKeyText.value, "");
+  const beforeInvalid = sent.length;
+  fCheck.click();
+  fKeyText.input("x".repeat(65537));
+  fSave.click();
+  assert.equal(sent.length, beforeInvalid, "invalid paste must not fall back to a stored identity");
+  fCancel.click();
+
+  // Switching modes, cancelling and changing proxy types discard pending key text.
+  edit();
+  paste();
+  fKeyFile.click();
+  assert.equal(fKeyText.value, "");
+  paste();
+  fCancel.click();
+  assert.equal(fKeyText.value, "");
+  edit();
+  paste();
+  fKind.value = "socks5";
+  fKind.onchange();
+  assert.equal(fKeyText.value, "");
+  const socks = action(fSave, "save");
+  assert.ok(!socks.keyText && !socks.proxy.key);
+  assert.deepEqual(socks.proxy.vault_keys, []);
+  flush();
+  for (const {cmd, keyText, ...rest} of sent) {
+    if (keyText) assert.ok(cmd === "check" || cmd === "save");
+    assert.ok(!JSON.stringify(rest).includes(marker), "key material outside the explicit input field");
+  }
+}
+
+test(true);
+test(false);
+console.log("PASS: SSH key selection, paste, IPC isolation and cancellation");

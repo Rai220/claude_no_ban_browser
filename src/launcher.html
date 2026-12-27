@@ -30,12 +30,19 @@
   .err { color:var(--bad); }
   .okc { color:var(--ok); }
   #overlay { position:fixed; inset:0; background:rgba(0,0,0,.35); display:flex; align-items:center; justify-content:center; }
-  .dlg { background:var(--card); border-radius:12px; padding:20px 22px; width:min(520px, 92vw); box-shadow:0 10px 40px rgba(0,0,0,.3); }
+  .dlg { background:var(--card); border-radius:12px; padding:20px 22px; width:min(568px, 94vw); max-height:calc(100vh - 24px); overflow:auto; box-shadow:0 10px 40px rgba(0,0,0,.3); }
   .dlg h2 { margin:0 0 14px; font-size:17px; }
-  .grid { display:grid; grid-template-columns:110px 1fr; gap:10px 12px; align-items:center; }
+  .grid { display:grid; grid-template-columns:110px minmax(0,1fr); gap:10px 12px; align-items:center; }
   .grid label { color:var(--mut); }
   .row { display:flex; gap:6px; }
-  input, select { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:6px 9px; min-width:0; }
+  input, select, textarea { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:7px; padding:6px 9px; min-width:0; }
+  .keyMode { display:flex; border-radius:8px; padding:3px; background:var(--bg); gap:3px; }
+  .keyMode button { flex:1; font-size:13px; padding:4px; border-color:transparent; border-radius:6px; }
+  .keyMode button[aria-pressed="true"] { background:var(--card); border-color:var(--line); color:var(--acc); font-weight:600; }
+  #fKey { flex:1; }
+  #fKeyText { display:block; width:100%; resize:vertical; min-height:66px; font:13px/1.35 ui-monospace, monospace; }
+  #fKeyText:not(:placeholder-shown) { -webkit-text-security:disc; }
+  #keyHint { white-space:normal; margin-top:5px; line-height:1.35; }
   input[readonly] { opacity:.6; }
   .footer { display:flex; justify-content:space-between; align-items:center; margin-top:16px; gap:10px; }
   #checkMsg { font-size:12.5px; margin-top:10px; min-height:1.2em; }
@@ -68,8 +75,21 @@
       </div>
       <label class="ssh"></label><div class="ssh sub" id="resolveMsg"></div>
       <label class="ssh">Пользователь</label><input class="ssh" id="fUser" placeholder="авто: из ~/.ssh/config или root" spellcheck="false">
-      <label class="ssh">Ключ</label><input class="ssh" id="fKey" placeholder="авто: из ~/.ssh/config, ssh-agent, ~/.ssh/id_*" spellcheck="false">
-      <label class="ssh"></label><div class="ssh sub" style="white-space:normal">Ключ копируется в зашифрованное хранилище браузера — потом ~/.ssh не нужен.</div>
+      <label class="ssh" id="keyLabel">Ключ SSH</label>
+      <div class="ssh keyMode" role="group" aria-labelledby="keyLabel">
+        <button id="fKeyFile" aria-pressed="true">Файл или авто</button>
+        <button id="fKeyPaste" aria-pressed="false">Вставить ключ</button>
+      </div>
+      <div class="ssh"></div>
+      <div class="ssh">
+        <div class="row" id="keyFileRow">
+          <input id="fKey" aria-label="Путь к закрытому ключу" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off">
+          <button id="fChooseKey">Выбрать файл…</button>
+        </div>
+        <textarea class="hidden" id="fKeyText" rows="3" wrap="off" aria-label="Закрытый ключ SSH" aria-describedby="keyHint"
+          placeholder="Вставьте закрытый ключ целиком,&#10;включая строки BEGIN и END" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+        <div class="sub" id="keyHint"></div>
+      </div>
       <label class="ssh macOnly">В обход VPN</label>
       <div class="row ssh macOnly" style="align-items:center">
         <label><input type="checkbox" id="fBypass"> соединяться с сервером через интерфейс</label>
@@ -109,7 +129,7 @@ let PRESETS = [];
 let lastJson = "";
 let confirmDelete = null;   // имя профиля, для которого показан запрос подтверждения
 let form = null;            // { mode, profile }
-let checkToken = 0;
+let checkToken = 0, pickerToken = 0;
 
 function card(p) {
   const status = p.running ? el("span", { class: "pill run" }, "открыт")
@@ -162,6 +182,24 @@ function presetOptions(sel, current) {
   PRESETS.forEach((p, i) => sel.append(el("option", { value: i }, p.name)));
 }
 
+function setKeyMode(paste, focus = false) {
+  pickerToken++;
+  form.paste = paste;
+  if (!paste) $("fKeyText").value = "";
+  $("keyFileRow").classList.toggle("hidden", paste);
+  $("fKeyText").classList.toggle("hidden", !paste);
+  $("fKeyFile").setAttribute("aria-pressed", String(!paste));
+  $("fKeyPaste").setAttribute("aria-pressed", String(paste));
+  const stored = form.vaultKeys.length > 0;
+  $("fKey").placeholder = stored ? "Использовать сохранённый ключ" : "Путь к файлу или авто";
+  $("keyHint").textContent = paste
+    ? "Ключ сохранится в зашифрованном хранилище после нажатия «Сохранить»."
+    : stored ? "Оставьте поле пустым, чтобы сохранить текущий ключ."
+             : "Если путь не указан, SSH подберёт ключ автоматически.";
+  if (focus) $(paste ? "fKeyText" : "fKey").focus();
+  scheduleResolve();
+}
+
 function syncKind() {
   const ssh = $("fKind").value === "ssh";
   for (const e of document.querySelectorAll(".ssh")) e.classList.toggle("hidden", !ssh);
@@ -169,25 +207,31 @@ function syncKind() {
   $("fHost").placeholder = ssh ? "IP или Host из ~/.ssh/config" : "хост";
   $("fPort").placeholder = ssh ? "порт: авто" : "порт";
   $("fIface").disabled = !$("fBypass").checked;
-  const stored = form && form.vaultKeys && form.vaultKeys.length;
-  $("fKey").placeholder = stored
-    ? `в хранилище: ${form.vaultKeys.join(", ")} — укажите файл, чтобы заменить`
-    : "авто: из ~/.ssh/config, ssh-agent, ~/.ssh/id_*";
-  scheduleResolve();
+  setKeyMode(ssh && form.paste);
 }
+
+function resetCheck() {
+  checkToken++;
+  $("fCheck").disabled = false;
+  setCheck("", null);
+}
+
 let resolveToken = 0, resolveTimer = null;
 function scheduleResolve() {
+  resetCheck();
   clearTimeout(resolveTimer);
+  const token = ++resolveToken;
+  $("resolveMsg").textContent = "";
   if ($("fKind").value !== "ssh") return;
   resolveTimer = setTimeout(() => {
-    const f = readForm();
-    if (!f.proxy.host) { $("resolveMsg").textContent = ""; return; }
-    send({ cmd: "resolve", token: ++resolveToken, proxy: f.proxy });
+    if (!form || token !== resolveToken) return;
+    const proxy = readProxy();
+    if (proxy.host) send({ cmd: "resolve", token, proxy, pasted: form.paste });
   }, 350);
 }
 
 function openForm(mode, p) {
-  form = { mode, profile: p };
+  form = { mode, profile: p, paste: false };
   $("formTitle").textContent = mode === "create" ? "Новый профиль" : `Профиль «${p.name}»`;
   $("fName").value = p ? p.name : ""; $("fName").readOnly = mode !== "create";
   const px = (p && p.proxy) || {};
@@ -221,12 +265,12 @@ function readForm() {
 
 function readProxy() {
   const kind = $("fKind").value, ssh = kind === "ssh";
+  const file = ssh && !form.paste && !looksLikeKey($("fKey").value);
   const opt = (id) => { const v = $(id).value.trim(); return ssh && v ? v : null; };
   return {
     kind, host: $("fHost").value.trim(), port: parseInt($("fPort").value, 10) || 0,
-    user: opt("fUser"), key: opt("fKey"),
-    // Ключи из хранилища сохраняются, пока не указан другой файл и галочка стоит.
-    vault_keys: ssh && !opt("fKey") && form ? form.vaultKeys : [],
+    user: opt("fUser"), key: file ? opt("fKey") : null,
+    vault_keys: file && !opt("fKey") ? form.vaultKeys : [],
     interface: ssh && $("fBypass").checked ? ($("fIface").value.trim() || "en0") : null,
   };
 }
@@ -248,7 +292,22 @@ window.ui = {
     if (j === lastJson) return; // не перерисовываем без изменений (раз в 2 с приходит обновление)
     lastJson = j; profiles = list; redraw();
   },
-  closeForm() { form = null; $("overlay").classList.add("hidden"); },
+  closeForm() {
+    clearTimeout(resolveTimer);
+    ++pickerToken; ++resolveToken; ++checkToken;
+    $("fKeyText").value = "";
+    $("fKey").value = "";
+    form = null;
+    $("overlay").classList.add("hidden");
+  },
+  keyChosen(token, path, error) {
+    if (!form || token !== pickerToken || form.paste || $("fKind").value !== "ssh") return;
+    ++pickerToken;
+    if (error) { setCheck(error, false); return; }
+    if (!path) return;
+    $("fKey").value = path;
+    scheduleResolve();
+  },
   formError(e) { setCheck(e, false); },
   resolved(token, text) { if (token === resolveToken) { $("resolveMsg").textContent = text; $("resolveMsg").className = "ssh sub" + (text.startsWith("⚠") ? " err" : ""); } },
   checkResult(token, ok, text) { if (token === checkToken) { setCheck(text, ok); $("fCheck").disabled = false; } },
@@ -261,25 +320,62 @@ window.ui = {
 $("add").onclick = () => openForm("create", null);
 $("fKind").onchange = syncKind;
 $("fBypass").onchange = syncKind;
-for (const id of ["fHost", "fPort", "fUser", "fKey"]) $(id).addEventListener("input", scheduleResolve);
+$("fCountry").onchange = resetCheck;
+$("fKeyFile").onclick = () => setKeyMode(false, true);
+$("fKeyPaste").onclick = () => setKeyMode(true, true);
+$("fChooseKey").onclick = () => send({ cmd: "chooseKey", token: ++pickerToken });
+$("fKeyText").addEventListener("input", resetCheck);
+const looksLikeKey = text => /-----BEGIN [^-]*PRIVATE KEY-----/.test(text);
+$("fKey").addEventListener("paste", e => {
+  const text = e.clipboardData?.getData("text/plain") || "";
+  if (!looksLikeKey(text)) return;
+  e.preventDefault();
+  setKeyMode(true, true);
+  $("fKeyText").value = text;
+});
+$("fKey").addEventListener("input", () => {
+  pickerToken++;
+  if (looksLikeKey($("fKey").value)) {
+    $("fKey").value = "";
+    setKeyMode(true, true);
+    setCheck("Вставьте ключ ещё раз с переносами строк.", false);
+  } else {
+    scheduleResolve();
+  }
+});
+for (const id of ["fHost", "fPort", "fUser", "fIface"]) $(id).addEventListener("input", scheduleResolve);
 $("fCancel").onclick = () => ui.closeForm();
-$("fSave").onclick = () => {
-  const f = readForm();
-  const miss = proxyMissing(f.proxy);
-  if (miss) { setCheck(miss + " — без прокси профиль не работает", false); return; }
-  send({ cmd: "save", mode: form.mode, name: f.name, proxy: f.proxy, identity: f.identity });
-};
-$("fCheck").onclick = () => {
+
+function submitForm(cmd) {
+  if (!form) return;
   const f = readForm();
   const miss = proxyMissing(f.proxy);
   if (miss) { setCheck(miss, false); return; }
-  checkToken++; $("fCheck").disabled = true;
-  setCheck(f.proxy.kind === "ssh" ? "Поднимаю SSH-туннель и проверяю внешний IP…" : "Проверяю прокси и внешний IP…", null);
-  send({ cmd: "check", token: checkToken, proxy: f.proxy, country: f.country || null });
-};
+  const message = { cmd, proxy: f.proxy };
+  // Секрет передаётся только по явному запросу, отдельно от полей профиля.
+  if (f.proxy.kind === "ssh" && form.paste) {
+    const text = $("fKeyText").value;
+    if (!text.trim()) { setCheck("Вставьте закрытый ключ SSH.", false); return; }
+    if (text.length > 65536) { setCheck("Закрытый ключ SSH должен быть не больше 64 КиБ.", false); return; }
+    message.keyText = text;
+  }
+  if (cmd === "save") {
+    send({ ...message, mode: form.mode, name: f.name, identity: f.identity });
+  } else {
+    $("fCheck").disabled = true;
+    setCheck(f.proxy.kind === "ssh" ? "Поднимаю SSH-туннель и проверяю внешний IP…" : "Проверяю прокси и внешний IP…", null);
+    send({ ...message, token: ++checkToken, country: f.country || null });
+  }
+}
+$("fSave").onclick = () => submitForm("save");
+$("fCheck").onclick = () => submitForm("check");
 document.addEventListener("keydown", (e) => {
+  if (!form || e.isComposing) return;
   if (e.key === "Escape") ui.closeForm();
-  if (e.key === "Enter" && form) $("fSave").click();
+  if (e.key === "Enter" && e.target?.tagName === "INPUT") {
+    e.preventDefault();
+    $("fSave").click();
+  }
 });
 send({ cmd: "ready" });
 </script>
