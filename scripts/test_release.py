@@ -31,7 +31,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.command('check', '--tag', f'v{v}'), v)
         self.command('check', '--tag', 'v9.0.0-invalid', success=False)
         self.command('bump', 'patch')
-        self.assertNotIn(f'minibrowser-{v}-windows', (self.root / 'README.md').read_text(encoding='utf-8'))
+        guide = (self.root / 'README.md').read_text(encoding='utf-8')
+        self.assertNotIn(f'minibrowser-{v}-windows', guide)
+        self.assertNotIn(f'releases/download/v{v}/', guide)
         self.command('check', success=False)  # нет описания изменений
         (self.root / 'CHANGELOG.md').write_text('## v' + v.rsplit('.', 1)[0] + '.'
                 + str(int(v.split('.')[-1])+1) + '\n\nTest\n')

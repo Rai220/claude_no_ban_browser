@@ -61,7 +61,7 @@ def bump(current, part):
     guide = ROOT / 'README.md'
     if guide.exists():
         text = guide.read_text(encoding='utf-8')
-        for prefix in ('minibrowser-', 'version=', 'например `'):
+        for prefix in ('minibrowser-', 'releases/download/v', 'version=', 'например `'):
             text = text.replace(prefix + current, prefix + new)
         guide.write_text(text, encoding='utf-8')
     print(f'v{new} — заполните начало CHANGELOG.md и выполните cargo test --locked')

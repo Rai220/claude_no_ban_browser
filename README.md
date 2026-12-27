@@ -9,19 +9,21 @@
 | [Desktop для трёх ОС](desktop/PORTABLE.md) | Официальный Linux-клиент в Podman, дисплей в локальной вкладке | Claude и Anthropic через SSH, прочие публичные HTTPS-сайты через сеть компьютера |
 | [Дополнительное окно Desktop для Apple Silicon](desktop/README.md) | Claude US.app, выбор в Dock или в профиле minibrowser | Те же правила Desktop, вход через выбранный профиль и доступ к файлам Mac |
 
-**Для установки из браузера** возьмите свежую сборку [из Artifacts для main](https://github.com/Rai220/claude_no_ban_browser/actions/workflows/build.yml?query=branch%3Amain+is%3Asuccess). Перейдите в открытый SSH-профиль и нажмите **Приложения** справа от вкладок. Установщики Desktop и CLI уже встроены в браузер. Исходники проекта отдельно скачивать не требуется. У опубликованного тега v0.3.0 этой панели ещё нет.
+**[Скачать ZIP для Windows x64](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.4.0/minibrowser-0.4.0-windows-x86_64.zip)** · [Все платформы и контрольные суммы](https://github.com/Rai220/claude_no_ban_browser/releases/latest)
+
+Начиная с v0.4.0 установщики Desktop и CLI встроены в minibrowser. Откройте SSH-профиль и нажмите **Приложения** справа от вкладок. Исходники проекта отдельно скачивать не требуется.
 
 Для SSH нужен OpenSSH Client. Для клиентов дополнительно установите Python 3.9+ (в Windows с командой `py -3`) и локальный Podman в режиме rootless. Для Desktop также нужен GnuPG (`gpg`, под Windows подойдёт Gpg4win). В Windows и macOS один раз создайте в Podman Desktop машину `podman-machine-default` без прав root. Для Windows используйте WSL 2. Эти системные программы устанавливаются отдельно.
 
 Программы Anthropic, ключи и данные аккаунтов не входят в Git и архивы релизов. При первом запуске CLI и Desktop предлагают скачать недостающие компоненты через выбранный SSH-профиль.
 
-**[Скачать последний выпуск](https://github.com/Rai220/claude_no_ban_browser/releases/latest)** · [Установка](#установка) · [SSH-сервер](server/README.md) · [Первый профиль](#первый-профиль) · [Если сеть заблокирована](#если-сеть-заблокирована) · [История версий](CHANGELOG.md)
+[Установка](#установка) · [SSH-сервер](server/README.md) · [Первый профиль](#первый-профиль) · [Если сеть заблокирована](#если-сеть-заблокирована) · [История версий](CHANGELOG.md)
 
 ![Вкладка Claude в minibrowser на macOS](assets/screenshots/claude.jpg)
 
 ## Установка
 
-В разделе **Assets** [последнего выпуска](https://github.com/Rai220/claude_no_ban_browser/releases/latest) выберите пакет для своей системы. Вместо `X.Y.Z` в названии стоит версия, например `0.3.0`. Рядом с каждым файлом лежит контрольная сумма `.sha256`.
+В разделе **Assets** [последнего выпуска](https://github.com/Rai220/claude_no_ban_browser/releases/latest) выберите пакет для своей системы. Вместо `X.Y.Z` в названии стоит версия, например `0.4.0`. Рядом с каждым файлом лежит контрольная сумма `.sha256`.
 
 | Система | Пакет | Как запустить |
 | --- | --- | --- |
@@ -35,7 +37,7 @@
 Для Ubuntu 24.04 скачайте DEB и его контрольную сумму. В каталоге загрузки выполните команды, подставив номер своего релиза.
 
 ```sh
-version=0.3.0
+version=0.4.0
 sha256sum -c "minibrowser_${version}_amd64.deb.sha256"
 sudo apt install "./minibrowser_${version}_amd64.deb"
 minibrowser
@@ -47,11 +49,11 @@ minibrowser
 
 Браузер использует [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). Если его нет, установите **Evergreen Runtime**. Для SSH-профилей включите [OpenSSH Client](https://learn.microsoft.com/windows-server/administration/openssh/openssh_install_firstuse) в дополнительных компонентах Windows. Для обычных HTTP- и SOCKS5-прокси он не нужен.
 
-Приложение распространяется без подписи издателя. В PowerShell сравните результат `Get-FileHash .\minibrowser-0.3.0-windows-x86_64.zip -Algorithm SHA256` со значением из файла `.sha256`.
+Приложение распространяется без подписи издателя. В PowerShell сравните результат `Get-FileHash .\minibrowser-0.4.0-windows-x86_64.zip -Algorithm SHA256` со значением из файла `.sha256`.
 
 ### macOS
 
-Для проверки архива скачайте также его контрольную сумму и выполните `shasum -a 256 -c minibrowser-0.3.0-macos-universal.zip.sha256`. Номер версии должен совпадать с именем скачанного файла.
+Для проверки архива скачайте также его контрольную сумму и выполните `shasum -a 256 -c minibrowser-0.4.0-macos-universal.zip.sha256`. Номер версии должен совпадать с именем скачанного файла.
 
 Сборка подписана ad-hoc и не проходила нотаризацию Apple. Если macOS не может проверить разработчика и вы доверяете источнику, после первой попытки запуска откройте «Системные настройки» → «Конфиденциальность и безопасность». В разделе «Безопасность» разрешите запуск minibrowser по [инструкции Apple](https://support.apple.com/ru-ru/guide/mac-help/mh40616/mac).
 
