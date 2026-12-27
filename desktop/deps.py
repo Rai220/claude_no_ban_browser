@@ -13,6 +13,7 @@ import tempfile
 import threading
 from urllib.parse import unquote
 
+import runtime
 import transport
 
 # Official Debian trixie-slim OCI layers, 2026-12-18. See docker.debian.net.
@@ -146,11 +147,6 @@ def _fetch_packages(tunnel, final, checks, sizes, progress):
                 job.cancel()
 
 
-def _offline(vm, tag, root):
-    sp.run(vm + ['build', '--pull=never', '--network=none', '-t', tag, str(root)],
-           check=True, stdout=sys.stderr, stderr=sp.PIPE)
-
-
 def build_base(vm, profile, tag, context, arch=None, *, cancel=None, progress=None):
     """Reuse only a verified dependency recipe, otherwise require a live SSH lease."""
     arch = arch or architecture(vm)
@@ -170,11 +166,14 @@ def build_base(vm, profile, tag, context, arch=None, *, cancel=None, progress=No
     plan_tag = 'localhost/mb-apt-plan:' + secrets.token_hex(8)
     try:
         tunnel.start()
-        with tempfile.TemporaryDirectory(dir=Path(context).parent) as tmp:
+        # Keep the hundreds of Debian paths away from deeply nested Windows
+        # release directories. Only generated contexts are placed here.
+        parent = None if sys.platform == 'win32' else Path(context).parent
+        with tempfile.TemporaryDirectory(prefix='mb-', dir=parent) as tmp:
             plan, final = Path(tmp)/'plan', Path(tmp)/'final'
             plan.mkdir()
             final.mkdir()
-            (plan/'Containerfile').write_text(PLAN, encoding='utf8')
+            (plan/'Containerfile').write_bytes(PLAN.encode('utf8'))
             url = f'https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/{rev}/trixie/slim/oci/blobs/rootfs.tar.gz'
             _fetch(tunnel, url, plan/'rootfs.tar.gz', digest, progress=progress, label='Базовая система Debian')
             repo = plan/'repo'
@@ -186,7 +185,7 @@ def build_base(vm, profile, tag, context, arch=None, *, cancel=None, progress=No
                            label=title + ' · ' + suite.split('/')[-1])
             if progress:
                 progress('Проверка индексов Debian…', 0, None)
-            _offline(vm, plan_tag, plan)
+            runtime.build_image(vm, plan_tag, plan, progress=progress)
             cmd = vm + ['run', '--rm', '--network=none', '--pull=never', plan_tag,
                         'apt-get', '--print-uris', '--no-install-recommends', '-y', 'install', *packages]
             paths = package_paths(sp.check_output(cmd, timeout=120, stderr=sp.PIPE).decode())
@@ -208,7 +207,7 @@ def build_base(vm, profile, tag, context, arch=None, *, cancel=None, progress=No
                      + ' '.join(packages) + ' && ' + cleanup,
                      f'LABEL {LABEL}="{fingerprint}"', '']
             (final/'Containerfile').write_bytes('\n'.join(lines).encode())
-            _offline(vm, tag, final)
+            runtime.build_image(vm, tag, final, progress=progress)
     finally:
         tunnel.stop()
         with contextlib.suppress(OSError, sp.SubprocessError):

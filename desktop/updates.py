@@ -53,9 +53,9 @@ def resolve(vm, folder, bundled):
 
 def install(vm, pair, folder, release, previous, smoke, cancel, say, *, progress=None):
     name = secrets.token_hex(16)
-    with tempfile.TemporaryDirectory(prefix='stage-', dir=folder) as tmp:
+    with tempfile.TemporaryDirectory(prefix='u-', dir=folder) as tmp:
         stage = Path(tmp)
-        root = stage / 'candidate'
+        root = stage / 'app'
         say('STATUS Скачиваю Claude Desktop ' + release.version + ' через SSH…')
         package = stage / 'claude.deb'
         download.fetch_desktop(pair, release, package, cancel=cancel, progress=progress)

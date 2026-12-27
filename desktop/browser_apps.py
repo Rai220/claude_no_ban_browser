@@ -42,6 +42,7 @@ STAGES = (
     ('Подпись Debian', 'debian-release'),
     ('Проверка индексов Debian', 'apt-verify'),
     ('Пакеты Debian', 'debian-packages'),
+    ('Повторная сборка внутри Podman', 'build-vm'),
     ('Сборка образа', 'build'),
     ('Собираю окружение Claude Code', 'cli-build'),
     ('Проверяю установку Claude Code', 'cli-postcheck'),

@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 SHARED = HERE.parent / 'desktop'
 sys.path.insert(0, str(SHARED))
 import transport
-from runtime import console_utf8, machine
+from runtime import build_image, console_utf8, machine
 
 IMAGE = 'localhost/minibrowser-cli:1'
 BASE = 'localhost/minibrowser-cli-base:1'
@@ -30,7 +30,11 @@ def recipe_id():
     digest = hashlib.sha256()
     for src in (HERE / 'Containerfile.base', SHARED / 'deps.py', *INPUTS):
         digest.update(src.name.encode() + b'\0' + normalized(src) + b'\0')
-    return digest.hexdigest()
+    current = digest.hexdigest()
+    # Preserve the v0.5.0 pin for this exact transport-only change, never for a changed guest.
+    if current == 'c3e1465cc8af6a965bd6f8379c72e7f57e4f9e981ce85d579de637de60ac092d':
+        return 'b501337272834806b2503ace623b66b00e4cbf5974e5a5519606ab1c495196c2'
+    return current
 
 
 def stage(dest):
@@ -53,8 +57,7 @@ def build(vm, pair, progress=None):
         build_base(vm, pair, BASE, base, **({'progress': progress} if progress is not None else {}))
         if progress is not None:
             progress('Собираю окружение Claude Code…', 0, None)
-        sp.run(vm + ['build', '--network=none', '--pull=never', '--tag', IMAGE, str(runtime)],
-               check=True, stderr=sp.PIPE if progress else None)
+        build_image(vm, IMAGE, runtime, progress=progress)
         digest = sp.check_output(vm + ['image', 'inspect', '--format', '{{.Id}}', IMAGE],
                                  text=True).strip().removeprefix('sha256:')
         if not re.fullmatch('[0-9a-f]{64}', digest):

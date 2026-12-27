@@ -1,5 +1,13 @@
 # История изменений
 
+## v0.5.1
+
+**[Скачать ZIP для Windows x64](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.5.1/minibrowser-0.5.1-windows-x86_64.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.5.1/minibrowser-0.5.1-windows-x86_64.zip.sha256)
+
+- При ошибке сборки Podman с кодом 125 в Windows установщик повторно собирает образ в той же локальной машине Podman. Он передаёт уже скачанные файлы в Linux без общего каталога Windows. Загрузка через SSH и запрет сети при сборке сохраняются.
+- Для сборки используются короткие пути. Диагностика учитывает оба потока вывода Podman и, если они есть, показывает номер шага, операцию и категорию сбоя.
+- Существующие профили, данные и проверенные образы CLI версии 0.5.0 сохраняются.
+
 ## v0.5.0
 
 **[Windows x64 · скачать ZIP](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.5.0/minibrowser-0.5.0-windows-x86_64.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.5.0/minibrowser-0.5.0-windows-x86_64.zip.sha256)

@@ -5,6 +5,7 @@ from pathlib import Path
 import socket
 import subprocess as sp
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -17,6 +18,107 @@ import runtime
 
 
 PAIR = {'profile': 'Demo', 'country': 'US', 'timezone': 'America/New_York', 'store_id': '1' * 32}
+
+
+class ImageBuildTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name) / 'Проба Windows'
+        self.root.mkdir()
+        (self.root / 'Containerfile').write_bytes(b'FROM scratch\nCOPY repo /repo\n')
+        self.podman = str(Path(work.name).absolute() / 'podman.exe')
+        self.vm = [self.podman, '--connection', runtime.VM]
+        self.tag = 'localhost/mb-apt-plan:abcdef123456'
+        self.machine = {'Name': runtime.VM, 'Rootful': False, 'State': 'running',
+                        'SSHConfig': {'Port': 12345, 'RemoteUsername': 'user', 'IdentityPath': 'test-id'}}
+        self.record = {'Name': runtime.VM, 'Identity': 'test-id',
+                       'URI': 'ssh://user@127.0.0.1:12345/run/user/1000/podman/podman.sock'}
+        self.info = {'host': {'os': 'linux', 'security': {'rootless': True}, 'hostname': 'fixture'},
+                     'store': {'graphRoot': '/home/user/images', 'runRoot': '/run/user/1000'}}
+        self.primary = sp.CalledProcessError(125, ['podman'], output=b'STEP 1/2', stderr=b'first error')
+
+    def test_offline_build_and_windows_retry_use_one_context(self):
+        (self.root / 'repo/dists').mkdir(parents=True)
+        data = b'\x00\xff\n\r'
+        (self.root / 'repo/dists/Packages.xz').write_bytes(data)
+        (self.root.parent / 'unrelated').touch()
+        progress = Mock()
+
+        def run(args, **kw):
+            self.assertTrue(kw['check'])
+            self.assertEqual((kw['stdout'], kw['stderr']), (sp.PIPE, sp.PIPE))
+            if 'build' in args:
+                self.assertEqual(kw['cwd'], self.root.absolute())
+                self.assertEqual(kw['stdin'], sp.DEVNULL)
+                self.assertEqual(args, self.vm + ['build', '--network=none', '--pull=never',
+                                                  '--http-proxy=false', '-t', self.tag, '-f', 'Containerfile', '.'])
+                raise self.primary
+            self.assertEqual(args[:-1], [self.podman, 'machine', 'ssh', '--username', 'user', runtime.VM])
+            script = args[-1]
+            self.assertNotIn(str(self.root), script)
+            self.assertNotIn('/mnt/', script)
+            self.assertIn('test "$(id -u)" = 1000', script)
+            self.assertIn('mktemp -d /var/tmp/', script)
+            self.assertIn('rm -rf -- "$work"', script)
+            self.assertIn('/usr/bin/podman --remote=false build --network=none --pull=never '
+                          '--http-proxy=false -t ' + self.tag + ' -f Containerfile .', script)
+            self.assertLess(script.index('tar --no-same-owner -xf -'), script.index('--remote=false build'))
+            with tarfile.open(fileobj=kw['stdin']) as archive:
+                self.assertEqual(set(archive.getnames()), {'Containerfile', 'repo', 'repo/dists',
+                                                           'repo/dists/Packages.xz'})
+                self.assertEqual(archive.extractfile('repo/dists/Packages.xz').read(), data)
+                self.assertEqual(archive.getmember('repo').mode, 0o755)
+                self.assertEqual(archive.getmember('repo/dists/Packages.xz').mode, 0o644)
+
+        with patch.object(sys, 'platform', 'win32'), patch.object(sp, 'run', side_effect=run) as invoke, \
+                patch.object(runtime, '_json', side_effect=[[self.machine], [self.record], self.info, self.info]):
+            runtime.build_image(self.vm, self.tag, self.root, progress=progress)
+        self.assertEqual(invoke.call_count, 2)
+        progress.assert_called_once_with('Повторная сборка внутри Podman…', 0, None)
+
+    def test_retry_failure_preserves_both_errors(self):
+        retry = sp.CalledProcessError(1, ['podman'], output=b'STEP 2/2', stderr=b'second error')
+        with patch.object(sys, 'platform', 'win32'), patch.object(sp, 'run', side_effect=[self.primary, retry]), \
+                patch.object(runtime, '_json', side_effect=[[self.machine], [self.record], self.info, self.info]), \
+                self.assertRaises(sp.CalledProcessError) as caught:
+            runtime.build_image(self.vm, self.tag, self.root)
+        self.assertIs(caught.exception, retry)
+        self.assertIs(caught.exception.__cause__, self.primary)
+
+    def test_no_archive_sent_to_changed_or_rootful_machine(self):
+        cases = [
+            [[dict(self.machine, Rootful=True)]],
+            [[dict(self.machine, Name='other')]],
+            [[dict(self.machine, State='stopped')]],
+            [[self.machine], [dict(self.record, URI=self.record['URI'].replace('127.0.0.1', '192.0.2.1'))]],
+            [[self.machine], [dict(self.record, Identity='other')]],
+            [[self.machine], [self.record], self.info, dict(self.info, store={'graphRoot': '/elsewhere'})],
+            [[self.machine], [self.record], self.info, dict(self.info, host={'os': 'linux', 'security': {'rootless': False}})],
+        ]
+        for probes in cases:
+            with patch.object(sys, 'platform', 'win32'), patch.object(runtime, '_json', side_effect=probes), \
+                    patch.object(sp, 'run', side_effect=self.primary) as run, self.assertRaises(RuntimeError):
+                runtime.build_image(self.vm, self.tag, self.root)
+            run.assert_called_once()
+
+    def test_unsafe_tags_and_contexts_are_rejected(self):
+        with patch.object(sp, 'run') as run:
+            for bad in ('localhost/bad:tag;id', 'localhost/a:1\n', 'localhost/a:$(echo)', 'registry/p:1', '../foo'):
+                self.assertRaises(ValueError, runtime.build_image, self.vm, bad, self.root)
+            run.assert_not_called()
+        (self.root / '.private').touch()
+        with self.assertRaises(ValueError):
+            runtime._archive_context(self.root, io.BytesIO())
+
+    def test_only_retry_windows_125_on_the_default_vm(self):
+        for platform, code, vm in [('linux', 125, self.vm), ('darwin', 125, self.vm),
+                                   ('win32', 1, self.vm), ('win32', 125, [self.podman, '--connection', 'other'])]:
+            with patch.object(sys, 'platform', platform), patch.object(runtime, '_machine_build') as retry, \
+                    patch.object(sp, 'run', side_effect=sp.CalledProcessError(code, ['podman'])), \
+                    self.assertRaises(sp.CalledProcessError):
+                runtime.build_image(vm, self.tag, self.root)
+            retry.assert_not_called()
 
 
 class RuntimeTests(unittest.TestCase):

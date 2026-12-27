@@ -218,7 +218,7 @@ class OfflineBase(unittest.TestCase):
             root = Path(tmp) / 'base'
             root.mkdir()
             (root / 'Containerfile').write_text('RUN apt-get install -y --no-install-recommends abc && true')
-            deps.build_base(['podman'], {'profile': 'test'}, 'base', root, 'arm64',
+            deps.build_base(['podman'], {'profile': 'test'}, 'localhost/base:1', root, 'arm64',
                             progress=lambda *r: reports.append(r))
         tunnel.start.assert_called_once()
         tunnel.stop.assert_called_once()
@@ -229,7 +229,7 @@ class OfflineBase(unittest.TestCase):
     def test_no_registry_or_direct_apt(self):
         self.assertTrue(deps.PLAN.startswith('FROM scratch'))
         with patch.object(deps.sp, 'run') as command:
-            deps._offline(['podman'], 'local', Path('test'))
+            deps.runtime.build_image(['podman'], 'localhost/test:1', Path('test'))
             argv = command.call_args.args[0]
             self.assertIn('--network=none', argv)
             self.assertIn('--pull=never', argv)

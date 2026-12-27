@@ -119,12 +119,15 @@ class BuildPortable(unittest.TestCase):
         self.assertIs(progress, self.progress)
         self.assertEqual([p.name for p in folder.iterdir()], ['Containerfile'])
 
-    def check_stage(self, args, check, stdout, stderr):
+    def check_stage(self, args, check, stdout, stderr, cwd, stdin):
         self.assertEqual(stderr, builder.sp.PIPE)
         self.assertTrue(check)
-        self.assertIs(stdout, sys.stderr)
+        self.assertEqual(stdout, builder.sp.PIPE)
+        self.assertEqual(stdin, builder.sp.DEVNULL)
+        self.assertEqual(args[-3:], ['-f', 'Containerfile', '.'])
+        self.assertIn('--http-proxy=false', args)
         self.assertEqual(args[:4], self.machine.return_value + ['build'])
-        folder = Path(args[-1])
+        folder = Path(cwd)
         self.calls.append(folder.name)
         self.assertIn('--network=none', args)
         self.assertIn('--pull=never', args)

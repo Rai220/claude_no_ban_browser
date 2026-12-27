@@ -2,9 +2,13 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -143,13 +147,16 @@ def machine():
             args = [podman, '--connection', _windows_connection(vm, connections)]
     else:
         raise RuntimeError('Поддерживаются macOS, Linux и Windows.')
-    info = _json(args + ['info', '--format', 'json'])
+    _require_rootless(_json(args + ['info', '--format', 'json']))
+    return args
+
+
+def _require_rootless(info):
     host = info.get('host', info.get('Host', {}))
     security = host.get('security', host.get('Security', {}))
     if (host.get('os', host.get('OS')) != 'linux'
             or security.get('rootless', security.get('Rootless')) is not True):
         raise RuntimeError('Требуется rootless Podman с Linux-контейнерами.')
-    return args
 
 
 def claim(file):
@@ -164,3 +171,123 @@ def claim(file):
     else:
         import fcntl
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _build_args(tag):
+    # The fallback runs through a shell in the local VM. No host paths, user
+    # options or unvalidated tags are ever put into that command.
+    if not re.fullmatch(r'localhost/[a-z0-9][a-z0-9_-]{0,62}:[a-z0-9][a-z0-9._-]{0,127}', tag):
+        raise ValueError('Недопустимое имя локального образа Podman.')
+    return ['build', '--network=none', '--pull=never', '--http-proxy=false',
+            '-t', tag, '-f', 'Containerfile', '.']
+
+
+def _machine_target(podman):
+    """Recheck the destination before sending anything to the local SSH shell."""
+    invalid = 'Не удалось подтвердить локальную rootless-машину Podman. Сборка остановлена.'
+    machines = _json([podman, 'machine', 'inspect', VM])
+    if not isinstance(machines, list) or len(machines) != 1 or not isinstance(machines[0], dict):
+        raise RuntimeError(invalid)
+    machine = machines[0]
+    cfg = machine.get('SSHConfig')
+    if (machine.get('Name') != VM or machine.get('State') != 'running'
+            or machine.get('Rootful') is not False or not isinstance(cfg, dict)):
+        raise RuntimeError(invalid)
+    user = cfg.get('RemoteUsername')
+    if not isinstance(user, str) or not re.fullmatch('[A-Za-z_][A-Za-z0-9_-]{0,63}', user) or user.lower() == 'root':
+        raise RuntimeError(invalid)
+    rows = _json([podman, 'system', 'connection', 'list', '--format', 'json'])
+    if not isinstance(rows, list):
+        raise RuntimeError(invalid)
+    matches = [row for row in rows if isinstance(row, dict) and row.get('Name') == VM]
+    if len(matches) != 1 or not isinstance(matches[0].get('URI'), str):
+        raise RuntimeError(invalid)
+    _windows_connection(machine, matches)
+    record = matches[0]
+    uri = urlsplit(record['URI'])
+    uid = re.fullmatch(r'/run/user/([1-9][0-9]{0,9})/podman/podman\.sock', uri.path)
+    if (not uid or not uri.port or uri.query or uri.fragment or not cfg.get('IdentityPath')
+            or not isinstance(cfg['IdentityPath'], str) or not isinstance(record.get('Identity'), str)
+            or os.path.normcase(record['Identity']) != os.path.normcase(cfg['IdentityPath'])):
+        raise RuntimeError(invalid)
+    shell = [podman, 'machine', 'ssh', '--username', user, VM]
+    remote = _json([podman, '--connection', VM, 'info', '--format', 'json'])
+    local = _json(shell + ['/usr/bin/podman --remote=false info --format json'])
+    for info in (remote, local):
+        if not isinstance(info, dict) or not all(isinstance(info.get(k), dict) for k in ('host', 'store')):
+            raise RuntimeError(invalid)
+        _require_rootless(info)
+    for section, field in (('host', 'hostname'), ('store', 'graphRoot'), ('store', 'runRoot')):
+        value = remote.get(section, {}).get(field)
+        if not value or value != local.get(section, {}).get(field):
+            raise RuntimeError(invalid)
+    return shell, uid[1]
+
+
+def _archive_context(context, stream):
+    """Only relative, regular files and directories from a private build stage."""
+    root = context.lstat()
+    if not stat.S_ISDIR(root.st_mode) or getattr(root, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError('Каталог сборки не должен быть ссылкой.')
+    with tarfile.open(fileobj=stream, mode='w') as archive:
+        for path in context.rglob('*'):
+            meta = path.lstat()
+            name = path.relative_to(context).as_posix()
+            if (getattr(meta, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not re.fullmatch(r'[a-zA-Z0-9_+~./-]+', name)
+                    or any(p.startswith('.') for p in name.split('/'))):
+                raise ValueError('Недопустимый путь в каталоге сборки.')
+            entry = tarfile.TarInfo(name)
+            if stat.S_ISDIR(meta.st_mode):
+                entry.type, entry.mode = tarfile.DIRTYPE, 0o755
+                archive.addfile(entry)
+            elif stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1:
+                entry.size = meta.st_size
+                entry.mode = 0o755 if name == 'browser' else 0o644
+                with path.open('rb') as source:
+                    archive.addfile(entry, source)
+            else:
+                raise ValueError('В каталоге сборки не допускаются ссылки и специальные файлы.')
+    stream.seek(0)
+
+
+def _machine_build(podman, tag, context):
+    args = _build_args(tag)
+    # Build on the VM's Linux filesystem rather than a Windows drive mount.
+    # Extract explicitly: podman build - can lose nested COPY sources.
+    with tempfile.TemporaryFile() as stream:
+        _archive_context(context, stream)
+        shell, uid = _machine_target(podman)
+        script = """set -eu
+export PATH=/usr/bin:/bin
+test "$(id -u)" = %s
+test "$(/usr/bin/podman --remote=false info --format '{{.Host.Security.Rootless}}')" = true
+umask 077
+work=$(mktemp -d /var/tmp/minibrowser-build.XXXXXXXXXX)
+trap 'cd /; rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+cd "$work"
+umask 022
+tar --no-same-owner -xf -
+/usr/bin/podman --remote=false %s </dev/null
+""" % (uid, ' '.join(args))
+        subprocess.run(shell + [script], check=True, stdin=stream, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def build_image(vm, tag, context, *, progress=None):
+    """Build offline, retrying a failed Windows remote build inside the same VM."""
+    args = _build_args(tag)
+    root = Path(context).absolute()
+    try:
+        subprocess.run(vm + args, check=True, cwd=root, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as first:
+        if (sys.platform != 'win32' or first.returncode != 125
+                or vm[1:] != ['--connection', VM] or not Path(vm[0]).is_absolute()):
+            raise
+        if progress:
+            progress('Повторная сборка внутри Podman…', 0, None)
+        try:
+            _machine_build(vm[0], tag, root)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as retry:
+            raise retry from first

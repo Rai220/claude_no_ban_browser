@@ -218,7 +218,7 @@ class UpdateTests(unittest.TestCase):
         def local(args, **kwargs):
             calls.append('offline')
             self.assertEqual(args[:4], ['podman', 'build', '--network=none', '--pull=never'])
-            self.assertNotIn('apt-get', (Path(args[-1]) / 'Containerfile').read_text())
+            self.assertNotIn('apt-get', (kwargs['cwd'] / 'Containerfile').read_text())
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(build, 'PIN', Path(tmp) / 'pin'), \
                 patch.dict(sys.modules, {'deps': fake}), patch.object(subprocess, 'run', side_effect=local), \

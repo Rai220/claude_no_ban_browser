@@ -138,7 +138,7 @@ def build(package, data, machine, pair=None, release=None, cancel=None, progress
     if data.is_symlink():
         raise ValueError('Недопустимый каталог данных.')
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='desktop-build-', dir=data) as temp:
+    with tempfile.TemporaryDirectory(prefix='b-', dir=data) as temp:
         stage = Path(temp)
         arch = stage_inputs(stage, package, release)
         version = VERSION if release is None else release.version
@@ -154,8 +154,7 @@ def build(package, data, machine, pair=None, release=None, cancel=None, progress
             progress('Сборка образа…', 0, None)
         for folder, tag in (('package', PACKAGE + version), ('session', DESKTOP + version)):
             check_cancelled()
-            sp.run(podman + ['build', '--network=none', '--pull=never', '-t', tag, str(stage / folder)],
-                   check=True, stdout=sys.stderr, stderr=sp.PIPE)
+            runtime.build_image(podman, tag, stage / folder, progress=progress)
         check_cancelled()
         image = sp.check_output(podman + ['image', 'inspect', '--format', '{{.Id}}', DESKTOP + version]).strip()
         image = image.removeprefix(b'sha256:')
