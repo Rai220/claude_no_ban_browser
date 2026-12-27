@@ -78,6 +78,20 @@ function test(isMac) {
   // A native file chooser returns a full Unicode path, or null on cancellation.
   edit();
   const file = isMac ? "/Users/test/.ssh/мои ключи/id" : "C:\\Users\\Тест\\Мои ключи\\id";
+  assert.equal(sent.at(-1).cmd, "keySource");
+  ui.keySource(sent.at(-1).token, file);
+  assert.equal(fKey.value, file);
+  const unchanged = action(fSave, "save");
+  assert.equal(unchanged.proxy.key, null);
+  assert.deepEqual(unchanged.proxy.vault_keys, ["saved"]);
+  ui.closeForm();
+  edit();
+  const delayed = sent.at(-1).token;
+  fKey.input('"' + file + '"');
+  ui.keySource(delayed, "stale key");
+  assert.equal(action(fSave, "save").proxy.key, file);
+  ui.closeForm();
+  edit();
   ui.keyChosen(choose(), file);
   assert.equal(fKey.value, file);
   ui.keyChosen(choose(), null);

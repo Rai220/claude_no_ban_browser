@@ -115,6 +115,11 @@ impl Launcher {
                 }
                 self.render();
             }
+            "keySource" => {
+                let Some(token) = msg["token"].as_u64() else { return };
+                let path = Profile::load(&name).ok().and_then(|p| vault::display_path(&p));
+                self.ui(format!("ui.keySource({token}, {})", js(path)));
+            }
             "chooseKey" => {
                 let Some(token) = msg["token"].as_u64() else { return };
                 match crate::key_picker::choose(window) {
@@ -162,6 +167,7 @@ impl Launcher {
             Some(Profile::load(&name)?)
         };
         let (mut proxy, pasted) = submitted_proxy(msg)?;
+        let source = if pasted.is_some() { Some(None) } else { proxy.key.clone().map(Some) };
         if let Some(key) = pasted {
             proxy.vault_keys = vec![key.import()?];
         } else if proxy.is_ssh() {
@@ -174,12 +180,13 @@ impl Launcher {
             if !keep {
                 p.identity = identity;
             }
-            p.save()
+            p.save().map(|()| p)
         } else {
-            Profile::create(&name, proxy, identity).map(|_| ())
+            Profile::create(&name, proxy, identity)
         };
-        forget_unused_keys();
-        result
+        let changed = result.as_ref().ok().and_then(|p| source.map(|path| (p.store_id.as_str(), path)));
+        sync_keys(changed);
+        result.map(|_| ())
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
@@ -207,7 +214,7 @@ impl Launcher {
                 std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
         }
-        forget_unused_keys();
+        sync_keys(None);
         self.toast(&format!("Профиль «{name}» удалён"), false);
         Ok(())
     }
@@ -346,16 +353,16 @@ fn migrate_keys_to_vault() {
 }
 
 /// Ключи в хранилище, которыми не пользуется ни один профиль, — удалить.
-fn forget_unused_keys() {
-    let mut used = Vec::new();
+fn sync_keys(change: Option<(&str, Option<String>)>) {
+    let mut used = std::collections::BTreeMap::new();
     for (_, p) in Profile::list() {
         match p {
-            Ok(p) => used.extend(p.proxy.vault_keys),
+            Ok(p) => { used.entry(p.store_id).or_insert_with(Vec::new).extend(p.proxy.vault_keys); }
             // Настройки профиля не читаются — неизвестно, какие ключи ему нужны.
             Err(_) => return,
         }
     }
-    if let Err(e) = vault::forget_unused_keys(&used) {
+    if let Err(e) = vault::sync_key_paths(&used, change) {
         eprintln!("хранилище ключей: {e}");
     }
 }
@@ -486,6 +493,24 @@ mod tests {
         msg.as_object_mut().unwrap().remove("keyText");
         Launcher::save(&msg).unwrap();
         assert_eq!(Profile::load("demo").unwrap().proxy.vault_keys, profile.proxy.vault_keys);
+        assert_eq!(vault::display_path(&profile).as_deref(), file.to_str());
+        // The same key can be selected from a different folder in each profile.
+        let other = dir.join("other path");
+        fs::copy(&file, &other).unwrap();
+        let mut second = msg.clone();
+        second["name"] = json!("other");
+        second["mode"] = json!("create");
+        second["proxy"]["key"] = json!(other);
+        Launcher::save(&second).unwrap();
+        let profile2 = Profile::load("other").unwrap();
+        assert_eq!(profile.proxy.vault_keys, profile2.proxy.vault_keys);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(vault::display_path(&profile2).as_deref(), other.to_str());
+        assert_eq!(vault::display_path(&profile).as_deref(), file.to_str());
+        msg["proxy"] = json!(profile.proxy);
+        Launcher::save(&msg).unwrap();
+        assert_eq!(vault::display_path(&Profile::load("demo").unwrap()).as_deref(), file.to_str());
+        msg["proxy"]["vault_keys"] = json!([]);
         msg["proxy"]["key"] = json!(key);
         let error = Launcher::save(&msg).unwrap_err();
         assert!(!error.contains("PRIVATE KEY"));

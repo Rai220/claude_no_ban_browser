@@ -44,6 +44,10 @@ pub struct Data {
     /// имя → ключ. Профили ссылаются на ключи по имени (ProxySettings::vault_keys).
     #[serde(default)]
     pub ssh_keys: BTreeMap<String, SshKey>,
+    /// Для одного ключа, импортированного из разных мест, у профилей разные пути.
+    /// None отмечает вставку текста без файла.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ssh_paths: BTreeMap<String, (String, Option<String>)>,
 }
 
 fn dir() -> PathBuf {
@@ -312,10 +316,29 @@ fn keygen() -> Command {
     cmd
 }
 
-/// Удаляет ключи, на которые не ссылается ни один профиль.
-pub fn forget_unused_keys(used: &[String]) -> Result<(), String> {
+/// Возвращается только путь для формы. Для старых профилей он есть в source.
+pub fn display_path(profile: &crate::profile::Profile) -> Option<String> {
+    let [name] = profile.proxy.vault_keys.as_slice() else { return None };
+    let data = read().ok()?;
+    let key = data.ssh_keys.get(name)?;
+    if let Some((id, path)) = data.ssh_paths.get(&profile.store_id) && id == name {
+        return path.clone();
+    }
+    (!key.source.is_empty() && key.source != "Вставлен вручную").then(|| key.source.clone())
+}
+
+/// Удаляем ненужные ключи и пути. При замене ключа меняем путь только его профиля.
+pub fn sync_key_paths(
+    used: &BTreeMap<String, Vec<String>>, change: Option<(&str, Option<String>)>,
+) -> Result<(), String> {
     update(|d| {
-        d.ssh_keys.retain(|name, _| used.contains(name));
+        d.ssh_keys.retain(|name, _| used.values().any(|keys| keys.contains(name)));
+        d.ssh_paths.retain(|id, (key, _)| used.get(id).is_some_and(|keys| keys.contains(key)));
+        if let Some((store, path)) = change
+            && let Some([key]) = used.get(store).map(Vec::as_slice)
+        {
+            d.ssh_paths.insert(store.to_owned(), (key.clone(), path));
+        }
         Ok(())
     })
 }

@@ -194,7 +194,7 @@ function setKeyMode(paste, focus = false) {
   $("fKey").placeholder = stored ? "Использовать сохранённый ключ" : "Путь к файлу или авто";
   $("keyHint").textContent = paste
     ? "Ключ сохранится в зашифрованном хранилище после нажатия «Сохранить»."
-    : stored ? "Оставьте поле пустым, чтобы сохранить текущий ключ."
+    : stored ? "Ключ уже сохранён. Чтобы заменить его, укажите новый файл или вставьте ключ."
              : "Если путь не указан, SSH подберёт ключ автоматически.";
   if (focus) $(paste ? "fKeyText" : "fKey").focus();
   scheduleResolve();
@@ -231,7 +231,7 @@ function scheduleResolve() {
 }
 
 function openForm(mode, p) {
-  form = { mode, profile: p, paste: false };
+  form = { mode, profile: p, paste: false, fromVault: false };
   $("formTitle").textContent = mode === "create" ? "Новый профиль" : `Профиль «${p.name}»`;
   $("fName").value = p ? p.name : ""; $("fName").readOnly = mode !== "create";
   const px = (p && p.proxy) || {};
@@ -240,11 +240,15 @@ function openForm(mode, p) {
   $("fPort").value = px.port || "";
   $("fUser").value = px.user || "";
   $("fKey").value = px.key || "";
+  $("fKey").title = "";
   form.vaultKeys = px.vault_keys || [];
   $("fBypass").checked = !!px.interface;
   $("fIface").value = px.interface || "en0";
   $("resolveMsg").textContent = "";
   syncKind();
+  if (p && form.vaultKeys.length === 1 && !px.key) {
+    send({ cmd: "keySource", token: ++pickerToken, name: p.name });
+  }
   presetOptions($("fCountry"), mode === "edit" ? (p.country || "") : undefined);
   if (mode === "create") $("fCountry").value = "0";
   setCheck("", null);
@@ -267,10 +271,12 @@ function readProxy() {
   const kind = $("fKind").value, ssh = kind === "ssh";
   const file = ssh && !form.paste && !looksLikeKey($("fKey").value);
   const opt = (id) => { const v = $(id).value.trim(); return ssh && v ? v : null; };
+  // The saved copy survives removal of the file shown in the editor.
+  const key = file && !form.fromVault ? opt("fKey")?.replace(/^"(.+)"$/, "$1") || null : null;
   return {
     kind, host: $("fHost").value.trim(), port: parseInt($("fPort").value, 10) || 0,
-    user: opt("fUser"), key: file ? opt("fKey") : null,
-    vault_keys: file && !opt("fKey") ? form.vaultKeys : [],
+    user: opt("fUser"), key,
+    vault_keys: file && !key ? form.vaultKeys : [],
     interface: ssh && $("fBypass").checked ? ($("fIface").value.trim() || "en0") : null,
   };
 }
@@ -300,12 +306,20 @@ window.ui = {
     form = null;
     $("overlay").classList.add("hidden");
   },
+  keySource(token, path) {
+    if (!form || token !== pickerToken || form.paste || !path || $("fKey").value) return;
+    form.fromVault = true;
+    $("fKey").value = path;
+    $("fKey").title = path;
+  },
   keyChosen(token, path, error) {
     if (!form || token !== pickerToken || form.paste || $("fKind").value !== "ssh") return;
     ++pickerToken;
     if (error) { setCheck(error, false); return; }
     if (!path) return;
+    form.fromVault = false;
     $("fKey").value = path;
+    $("fKey").title = path;
     scheduleResolve();
   },
   formError(e) { setCheck(e, false); },
@@ -335,6 +349,8 @@ $("fKey").addEventListener("paste", e => {
 });
 $("fKey").addEventListener("input", () => {
   pickerToken++;
+  form.fromVault = false;
+  $("fKey").title = "";
   if (looksLikeKey($("fKey").value)) {
     $("fKey").value = "";
     setKeyMode(true, true);
