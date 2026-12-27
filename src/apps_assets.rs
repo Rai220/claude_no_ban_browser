@@ -65,12 +65,11 @@ const FILES: &[(&str, &[u8])] = sources![
 ];
 
 fn private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
     #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(path)?;
+    DirBuilder::new().mode(0o700).create(path)?;
     #[cfg(windows)]
     {
+        DirBuilder::new().create(path)?;
         let dir = OpenOptions::new()
             .access_mode(READ_CONTROL | WRITE_DAC)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
