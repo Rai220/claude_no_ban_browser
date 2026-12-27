@@ -153,6 +153,9 @@ def classify(text: str) -> Optional[str]:
 # Match only known source files and known call sites. Do not load source lines,
 # format tracebacks, inspect locals or use the actual class name of user exceptions.
 _SITES = {
+    'win_cli': '_run _session _wait _active _workspace _environment installed install main _interactive',
+    'win_guard': 'check verify start grant allow_traversal check_null udp_check null_permission',
+    'win_release': 'install path_for _verified _latest _manifest _publish _binary',
     'browser_apps': 'main run status native_app cli_installed desktop_paths progress show',
     'runtime': '_json _windows_connection machine inspect claim browser_binary data_dir build_image _machine_build _machine_target _archive_context',
     'build': 'build main recipe_id stage',

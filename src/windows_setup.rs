@@ -185,6 +185,8 @@ pub fn status() -> Vec<Component> {
         ("podman", pod.is_some()),
         ("machine", vm.as_deref().is_some_and(rootless)),
         ("gpg", gpg().is_some()),
+        ("git", find(&[("ProgramFiles", r"Git\cmd\git.exe")]).is_some()),
+        ("pwsh", find(&[("ProgramFiles", r"PowerShell\7\pwsh.exe")]).is_some()),
     ];
     items.into_iter().map(|(id, ready)| Component { id, ready }).collect()
 }
@@ -194,6 +196,8 @@ fn package(id: &str) -> Option<&'static str> {
         "python" => Some("Python.Python.3.12"),
         "podman" => Some("Podman.CLI"),
         "gpg" => Some("GnuPG.Gpg4win"),
+        "git" => Some("Git.Git"),
+        "pwsh" => Some("Microsoft.PowerShell"),
         _ => None,
     }
 }
@@ -295,6 +299,8 @@ mod tests {
         assert_eq!(package("python"), Some("Python.Python.3.12"));
         assert_eq!(package("podman"), Some("Podman.CLI"));
         assert_eq!(package("gpg"), Some("GnuPG.Gpg4win"));
+        assert_eq!(package("git"), Some("Git.Git"));
+        assert_eq!(package("pwsh"), Some("Microsoft.PowerShell"));
         for bad in ["", "Python", "podman --force", "ssh;whoami", "machine\n", "../winget"] {
             assert_eq!(install_command(bad).unwrap_err(), UNKNOWN);
         }

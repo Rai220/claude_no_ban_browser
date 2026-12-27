@@ -32,8 +32,8 @@ def _mac_terminal(argv):
         raise
 
 
-def open_cli(profile: str, store_id: str, preset: str) -> None:
-    if (preset not in ('us', 'uae') or not isinstance(profile, str) or not isinstance(store_id, str)
+def open_cli(profile: str, store_id: str, preset: str, *, project=None, native=False) -> None:
+    if ((not native and preset not in ('us', 'uae')) or not isinstance(profile, str) or not isinstance(store_id, str)
             or not re.fullmatch('[A-Za-z0-9_][A-Za-z0-9_-]{0,39}', profile)
             or not re.fullmatch('[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', store_id)):
         raise RuntimeError('Выберите действующий SSH-профиль США или ОАЭ.')
@@ -51,6 +51,16 @@ def open_cli(profile: str, store_id: str, preset: str) -> None:
     if not python.is_absolute() or not python.is_file():
         raise RuntimeError('Не найден консольный Python 3. Проверьте установку Python.')
     argv = [str(python), '-IB', str(CLI), preset, '--profile', profile]
+    if project is not None:
+        project = Path(project)
+        if not project.is_absolute() or not project.is_dir() or project == project.parent:
+            raise RuntimeError('Выберите отдельную локальную папку проекта.')
+        argv += ['--project', str(project)]
+    if native:
+        if sys.platform != 'win32' or project is None:
+            raise RuntimeError('Для Claude Code Windows выберите папку проекта.')
+        settings['MINIBROWSER_PROJECT'] = str(project)
+        argv = [str(python), '-IB', str(Path(__file__).with_name('win_cli.py')), profile, store_id]
     try:
         if sys.platform == 'win32':
             sp.Popen(argv, creationflags=sp.CREATE_NEW_CONSOLE, env={**os.environ, **settings})

@@ -11,6 +11,10 @@
 
 mod apps_assets;
 mod browser;
+#[cfg(windows)]
+mod cli_relay;
+#[cfg(windows)]
+mod win_probe;
 mod desktop;
 mod desktop_tunnel;
 #[cfg(windows)]
@@ -190,6 +194,22 @@ fn main() {
     // Создаём данные браузера с доступом только для текущего пользователя.
     unsafe { libc::umask(0o077) };
     let raw: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    match &raw[1..] {
+        [op] if op == "--win-relay" => {
+            std::process::exit(if cli_relay::serve().is_ok() { 0 } else { 12 });
+        }
+        [op] if op == "--win-nul" => {
+            let device = std::fs::OpenOptions::new().read(true).write(true).open("NUL");
+            std::process::exit(if device.is_ok() { 0 } else { 23 });
+        }
+        [op, port] if op == "--win-probe" => {
+            let Ok(port) = port.parse::<u16>() else { std::process::exit(2) };
+            if let Err(code) = win_probe::check() { std::process::exit(code.into()); }
+            std::process::exit(if cli_relay::probe(port).is_ok() { 0 } else { 24 });
+        }
+        _ => {}
+    }
     #[cfg(all(windows, not(debug_assertions)))]
     if raw.iter().skip(1).any(|arg| matches!(arg.as_str(),
         "--help" | "-h" | "-V" | "--version" | "--list-profiles" | "--list-presets"

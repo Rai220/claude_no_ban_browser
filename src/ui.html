@@ -189,6 +189,16 @@
         <button class="pri" id="appsAccept">Установить через SSH</button>
       </div>
       <div class="appsGrid">
+        <section class="appCard hidden" id="nativeCard">
+          <div class="appTitle">
+            <strong>Claude Code · Windows</strong><span id="nativeStatus"></span>
+          </div>
+          <div class="mut">Локальный проект, PowerShell и Git. Отдельный вход. Нужны Python и GnuPG.</div>
+          <div class="appActions">
+            <button class="pri hidden" id="nativeOpen">Открыть проект…</button>
+            <button disabled id="nativeInstall">Установить…</button>
+          </div>
+        </section>
         <section class="appCard">
           <div class="appTitle">
             <svg width="18" height="18" viewBox="0 0 20 20" stroke="currentColor" fill="none" stroke-width="1.5" aria-hidden="true">
@@ -212,6 +222,7 @@
           <div class="mut" id="cliDescription">Помощник для работы с кодом в терминале.</div>
           <div class="appActions">
             <button class="pri hidden" id="cliOpen">Открыть терминал</button>
+            <button class="hidden" id="projectOpen">С папкой…</button>
             <button disabled id="cliInstall">Установить…</button>
           </div>
         </section>
@@ -228,7 +239,7 @@
         </details>
       </div>
       <div class="mut appsFoot">
-        Нужны Python 3.9+ и Podman. Для Desktop также нужен GnuPG.
+        Для клиентов в Linux-контейнере нужны Python 3.9+ и Podman. Для Desktop также нужен GnuPG.
         <br>Вход в каждый клиент выполняется отдельно.<span id="appsMac"></span>
       </div>
     </div>
@@ -370,9 +381,10 @@ if (window.isMac) {
   $("desktopDescription").textContent = "Откроется в Claude US, если он установлен, или в локальной вкладке.";
   $("appsMac").textContent = " В Claude US на Mac можно войти через браузер.";
 }
-const appNames = { desktop: "Claude Desktop", cli: "Claude Code" };
+const appNames = { desktop: "Claude Desktop", cli: "Claude Code", native: "Claude Code для Windows" };
 let appState = {};
 let confirming = "";
+let opening = "";
 
 function appsVisible() {
   return !$("appsPanel").classList.contains("hidden");
@@ -381,7 +393,8 @@ function appsVisible() {
 function canUseApp(app) {
   const s = appState;
   return appsVisible() && !blocked && s.ssh && s.ready && !s.busy &&
-    (app === "desktop" || (app === "cli" && ["US", "AE"].includes(s.country)));
+    (app === "desktop" || (app === "native" && !$("nativeCard").classList.contains("hidden")) ||
+      (app === "cli" && ["US", "AE"].includes(s.country)));
 }
 
 let operationStart = 0;
@@ -433,10 +446,21 @@ function renderApps() {
     $("appsQuestion").textContent = "Скачать " + (update ? "обновление " : "") + appNames[confirming] +
       " и зависимости через SSH профиля «" + s.profile + "»?";
     $("appsAccept").textContent = update ? "Обновить через SSH" : "Установить через SSH";
+    if (confirming === "native") {
+      $("appsQuestion").textContent += " Перед установкой Windows проверит защищённый запуск. Для Git может временно потребоваться доступ этого сеанса к устройству NUL.";
+    }
+    if (opening) {
+      $("appsQuestion").textContent = opening === "native"
+        ? "Разрешить запуск программ Windows и изменение файлов проекта? На время сеанса папка получит букву диска. Доступ выдаётся только процессам этого сеанса, включая доступ к NUL для Git. Прямой выход в сеть запрещён."
+        : "Разрешить Claude Code изменять файлы в выбранной папке? В контейнере Linux она появится как /project.";
+      $("appsAccept").textContent = "Выбрать папку…";
+    }
   }
   const regionMissing = s.ssh && !["US", "AE"].includes(s.country);
   $("cliDescription").textContent = regionMissing ? "Для CLI выберите профиль США (US) или ОАЭ (AE)." :
-    "Помощник для работы с кодом в терминале.";
+    "Терминал в Linux-контейнере Podman. Можно подключить папку проекта.";
+  $("projectOpen").classList.toggle("hidden", !s.cli);
+  $("projectOpen").disabled = !canUseApp("cli") || !!confirming;
   for (const app of Object.keys(appNames)) {
     const installed = !!s[app], enabled = canUseApp(app) && !confirming;
     const status = $(app + "Status"), open = $(app + "Open"), install = $(app + "Install");
@@ -544,7 +568,10 @@ function renderHome() {
 
 // ---------- API для Rust ----------
 window.ui = {
-  windowsTools() { $("appsWindows").classList.remove("hidden"); },
+  windowsTools() {
+    $("appsWindows").classList.remove("hidden");
+    $("nativeCard").classList.remove("hidden");
+  },
   apps(status) {
     if (confirming && (status.busy || status.error || status.profile !== appState.profile ||
         status.country !== appState.country || status[confirming] !== appState[confirming])) confirming = "";
@@ -732,16 +759,34 @@ $("copyReport").onclick = async () => {
 $("appsRefresh").onclick = refreshApps;
 $("appsClose").onclick = () => { togglePanel(null); $("btnApps").focus(); };
 for (const app of Object.keys(appNames)) {
-  $(app + "Open").onclick = () => runApp(app, false);
+  $(app + "Open").onclick = () => app === "native" ? confirmProject("native") : runApp(app, false);
   $(app + "Install").onclick = () => {
     if (!canUseApp(app) || confirming) return;
+    opening = "";
     confirming = app;
     renderApps();
     $("appsConfirm").scrollIntoView({block:"nearest"});
     $("appsCancel").focus();
   };
 }
-$("appsAccept").onclick = () => runApp(confirming, true);
+function confirmProject(target) {
+  const app = target === "native" ? "native" : "cli";
+  if (!canUseApp(app) || !appState[app] || confirming) return;
+  opening = target;
+  confirming = app;
+  renderApps();
+  $("appsConfirm").scrollIntoView({block:"nearest"});
+  $("appsCancel").focus();
+}
+$("projectOpen").onclick = () => confirmProject("project");
+$("appsAccept").onclick = () => {
+  if (!opening) return runApp(confirming, true);
+  if (!confirming || !canUseApp(confirming) || !appState[confirming]) return;
+  const target = opening, app = confirming;
+  opening = confirming = "";
+  ui.apps({ ...appState, busy: app, message:"Выберите папку проекта…", error:false });
+  send({cmd:"appOpen", app:target});
+};
 $("appsCancel").onclick = () => {
   if (!confirming) return;
   const app = confirming;

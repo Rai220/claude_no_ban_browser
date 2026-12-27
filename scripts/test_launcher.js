@@ -228,12 +228,12 @@ function test(isMac) {
   fCancel.click();
 
   if (!isMac) {
-    const current = ["ssh", "winget", "python", "wsl", "podman", "machine", "gpg"]
+    const current = ["ssh", "winget", "python", "wsl", "podman", "machine", "gpg", "git", "pwsh"]
       .map(id => ({id, ready:id==="winget"}));
     ui.windowsTools(false);
     action(nodes.windowsHelp, "checkWindows");
     ui.windowsStatus(current, null);
-    assert.equal(nodes.windowsList.children.length, 7);
+    assert.equal(nodes.windowsList.children.length, 9);
     const beforePrompt = sent.length;
     ctx.windowsConfirm("python");
     assert.ok(nodes.windowsPrompt.textContent.includes("WinGet"));

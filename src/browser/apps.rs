@@ -10,6 +10,7 @@ pub(super) struct State {
     busy: &'static str,
     desktop: bool,
     cli: bool,
+    native: bool,
     message: String,
     downloaded: Option<u64>,
     total: Option<u64>,
@@ -30,6 +31,7 @@ pub(super) struct Update {
     error: bool,
     desktop: Option<bool>,
     cli: Option<bool>,
+    native: Option<bool>,
 }
 
 impl State {
@@ -56,6 +58,11 @@ fn action(cmd: &str, target: &str) -> Option<(&'static str, &'static str)> {
         ("appOpen", "desktop") => ("open-desktop", "desktop"),
         ("appInstall", "cli") => ("install-cli", "cli"),
         ("appOpen", "cli") => ("open-cli", "cli"),
+        ("appOpen", "project") => ("open-project", "cli"),
+        #[cfg(windows)]
+        ("appInstall", "native") => ("install-native", "native"),
+        #[cfg(windows)]
+        ("appOpen", "native") => ("open-native", "native"),
         _ => return None,
     })
 }
@@ -71,7 +78,7 @@ impl App {
             "busy": s.busy, "error": s.error, "message": s.message,
             "downloaded": s.downloaded, "total": s.total,
             "log": s.log.join("\n"),
-            "desktop": s.desktop, "cli": s.cli,
+            "desktop": s.desktop, "cli": s.cli, "native": s.native,
         });
         self.ui(format!("ui.apps({})", js(info)));
     }
@@ -82,6 +89,17 @@ impl App {
             self.apps_status();
             return;
         }
+        let project = if matches!(task, "open-native" | "open-project") {
+            match crate::key_picker::choose_project(&self.pages.window) {
+                Ok(Some(folder)) => Some(folder),
+                result => {
+                    self.apps.error = result.is_err();
+                    self.apps.message = result.err().unwrap_or_else(|| "Открытие отменено.".into());
+                    self.apps_status();
+                    return;
+                }
+            }
+        } else { None };
         self.apps.busy = busy;
         self.apps.begin(task);
         self.apps.downloaded = None;
@@ -93,8 +111,8 @@ impl App {
         let events = self.pages.events.clone();
         std::thread::spawn(move || {
             let send = |status| { let _ = events.send_event(UserEvent::Apps(status)); };
-            if let Err(message) = run(&profile, task, &send) {
-                send(Update { done: true, error: true, message, desktop: None, cli: None,
+            if let Err(message) = run(&profile, task, project.as_deref(), &send) {
+                send(Update { done: true, error: true, message, desktop: None, cli: None, native: None,
                               downloaded: None, total: None, diagnostic: Some("launcher=helper_unavailable".into()) });
             }
         });
@@ -126,6 +144,7 @@ impl App {
         }
         if let Some(value) = update.desktop { self.apps.desktop = value; }
         if let Some(value) = update.cli { self.apps.cli = value; }
+        if let Some(value) = update.native { self.apps.native = value; }
         self.apps.error = update.error;
         self.apps.message = update.message;
         self.apps_status();
@@ -158,7 +177,7 @@ fn interpreter() -> Option<Command> {
     Some(Command::new("python3"))
 }
 
-fn run(profile: &Profile, task: &str, send: &impl Fn(Update)) -> Result<(), String> {
+fn run(profile: &Profile, task: &str, project: Option<&std::path::Path>, send: &impl Fn(Update)) -> Result<(), String> {
     if !crate::desktop_tunnel::unchanged(profile) {
         return Err("Настройки профиля изменились. Откройте профиль заново.".into());
     }
@@ -176,6 +195,10 @@ fn run(profile: &Profile, task: &str, send: &impl Fn(Update)) -> Result<(), Stri
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     if std::env::var_os("MINIBROWSER_HOME").is_some() {
         cmd.env("MINIBROWSER_HOME", data);
+    }
+    cmd.env_remove("MINIBROWSER_PROJECT");
+    if let Some(dir) = project {
+        cmd.env("MINIBROWSER_PROJECT", dir);
     }
     let mut child = cmd.spawn().map_err(|_| "Нужен Python 3.9 или новее. В Windows проверьте команду py -3.")?;
     let reader = BufReader::new(child.stdout.take().expect("piped stdout"));

@@ -1,5 +1,16 @@
 # История изменений
 
+## v0.6.0
+
+**[Скачать ZIP для Windows x64](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.6.0/minibrowser-0.6.0-windows-x86_64.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.6.0/minibrowser-0.6.0-windows-x86_64.zip.sha256)
+
+- **Claude Code · Windows** запускает Windows-версию CLI в выбранной локальной папке. Для неё доступны PowerShell 7 и Git для Windows. В панели «Приложения» выберите эту карточку, установите клиент через SSH и нажмите «Открыть проект…». Вход отдельный от веб-версии и Linux-клиента.
+- Нативный режим использует Windows AppContainer с ограничениями сети для дерева процессов. Перед запуском проверяются сетевые ограничения и SSH. При сбое проверки клиент не запускается. На время работы проект отображается как дополнительная буква диска. Изменения сразу записываются в исходную папку.
+- Для прежнего Linux-клиента добавлена кнопка «С папкой…» с доступом на запись к выбранному проекту.
+- Включены исправления сборки Desktop на Windows из v0.5.1.
+
+Подробнее о требованиях и правах доступа читайте в [инструкции для Windows](https://github.com/Rai220/claude_no_ban_browser/blob/v0.6.0/README.md#локальный-проект-в-windows).
+
 ## v0.5.1
 
 **[Скачать ZIP для Windows x64](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.5.1/minibrowser-0.5.1-windows-x86_64.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.5.1/minibrowser-0.5.1-windows-x86_64.zip.sha256)

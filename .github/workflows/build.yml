@@ -61,6 +61,8 @@ jobs:
           python -IB desktop/test_app_terminal.py
           python -IB desktop/test_browser_apps.py
           python -IB desktop/test_diagnostics.py
+          python -IB desktop/test_win_release.py
+          python -IB desktop/test_win_cli.py
           python -IB server/test_server.py
           python -B desktop/test_bridge.py
           python -IB desktop/portable.py --help
@@ -127,6 +129,8 @@ jobs:
           Expand-Archive "target/dist/minibrowser-$env:VERSION-windows-x86_64.zip" "$env:RUNNER_TEMP/minibrowser"
           $bin = "$env:RUNNER_TEMP/minibrowser/minibrowser.exe"
           if ((Get-Item $bin).VersionInfo.ProductVersion -ne $env:VERSION) { throw "Wrong exe version" }
+          python -IB scripts/test_native_windows.py $bin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test_desktop_profiles.py $bin
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python scripts/test_profiles.py $bin

@@ -408,7 +408,9 @@ const prerequisites = {
   wsl: ["WSL 2", "Linux для контейнеров. Нужна виртуализация.", "Microsoft · WSL без дистрибутива", "Установить"],
   podman: ["Podman CLI", "Достаточно консольной версии", "WinGet · Podman.CLI", "Установить"],
   machine: ["Машина Podman", "Локальная podman-machine-default без прав root", "Podman · образ виртуальной машины", "Создать"],
-  gpg: ["GnuPG", "Проверка подписи Claude Desktop", "WinGet · GnuPG.Gpg4win", "Установить"],
+  gpg: ["GnuPG", "Подписи Desktop и Claude Code для Windows", "WinGet · GnuPG.Gpg4win", "Установить"],
+  git: ["Git для Windows", "Для локальных репозиториев и Git Bash", "WinGet · Git.Git", "Установить"],
+  pwsh: ["PowerShell 7", "Для команд Claude Code в Windows", "WinGet · Microsoft.PowerShell", "Установить"],
 };
 let windowsReady = {}, windowsBusy = false, installing = "", pending = "";
 function windowsNote(text, error = false) {

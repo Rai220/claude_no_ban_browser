@@ -15,6 +15,7 @@ import updates
 import download
 import diagnostics
 import app_terminal
+import win_cli
 
 # cli/guest.py and desktop/guest/ share a name. Only expose the CLI directory
 # while importing the launcher and its build module.
@@ -25,13 +26,15 @@ try:
 finally:
     sys.path[:] = _host_path
 
-ACTIONS = {'status', 'install-desktop', 'install-cli', 'open-desktop', 'open-cli'}
+ACTIONS = {'status', 'install-desktop', 'install-cli', 'open-desktop', 'open-cli', 'open-project',
+           'install-native', 'open-native'}
 PRESETS = {'US': 'us', 'AE': 'uae'}
 
 # Fixed tokens only. Display labels can include user data.
 STAGES = (
     ('Проверяю локальное', 'podman-preflight'),
     ('Устанавливаю Claude Code', 'cli-setup'),
+    ('Проверяю Claude Code для Windows', 'windows-cli'),
     ('Проверяю версию через SSH', 'desktop-metadata'),
     ('Скачиваю Claude Desktop', 'desktop-download'),
     ('Индекс Claude Desktop', 'desktop-index'),
@@ -118,16 +121,41 @@ def run(action, name, store_id, emit):
     on_download = runtime.DownloadProgress(
         lambda label, current, total: emit(message=label, downloaded=current, total=total))
     preset = PRESETS.get(pair['country'])
-    if action.endswith('-cli') and not preset:
+    if (action.endswith('-cli') or action == 'open-project') and not preset:
         raise RuntimeError('Для Claude Code выберите профиль с проверкой страны US или AE.')
+    if action.endswith('-native'):
+        if sys.platform != 'win32':
+            raise RuntimeError('Нативный запуск доступен на Windows.')
+        if action == 'install-native':
+            emit(message='Устанавливаю Claude Code для Windows через SSH…')
+            win_cli.install(pair, on_download)
+            emit(done=True, native=True, message='Готово. Нажмите «Открыть проект…» и выберите папку.')
+        else:
+            if not win_cli.installed(pair):
+                raise RuntimeError('Сначала установите Claude Code для Windows.')
+            app_terminal.open_cli(name, store_id, preset, native=True,
+                                  project=os.environ.get('MINIBROWSER_PROJECT'))
+            emit(done=True, native=True, message='Запрошен запуск Windows-терминала. Дождитесь проверки SSH.')
+        return
+    if action == 'status' and sys.platform == 'win32':
+        emit(native=win_cli.installed(pair), message='Проверяю Claude Code для Windows…')
     emit(message='Проверяю локальное окружение Podman…')
-    vm = runtime.machine()
+    try:
+        vm = runtime.machine()
+    except (RuntimeError, OSError, sp.SubprocessError) as exc:
+        if sys.platform != 'win32' or action != 'status':
+            raise
+        for line in diagnostics.describe(exc):
+            emit(message='', diagnostic=line)
+        emit(done=True, message='Podman недоступен для Desktop и Linux CLI. '
+             'Claude Code для Windows можно использовать без Podman.', cli=False, desktop=False)
+        return
     native = native_app()
     data, bundled = desktop_paths(native)
 
     if action == 'status':
         root, _, _, _ = updates.resolve(vm, data / 'releases', bundled)
-        message = '' if download._binary('gpg') else 'Для установки Desktop нужен GnuPG (Windows — Gpg4win).'
+        message = '' if download._binary('gpg') else 'Для Desktop и нативного Claude Code нужен GnuPG (Windows — Gpg4win).'
         emit(done=True, message=message, desktop=bool(root), cli=bool(preset and cli_installed(vm, pair)))
         return
     if action == 'install-cli':
@@ -144,10 +172,13 @@ def run(action, name, store_id, emit):
                 raise RuntimeError('Установка завершена, но проверить Claude Code не удалось. Нажмите «Проверить снова».')
         emit(done=True, cli=True, message='Claude Code готов. Откройте терминал для входа.')
         return
-    if action == 'open-cli':
+    if action in ('open-cli', 'open-project'):
         if not cli_installed(vm, pair):
             raise RuntimeError('Сначала установите Claude Code для этого профиля.')
-        app_terminal.open_cli(name, store_id, preset)
+        if action == 'open-project':
+            app_terminal.open_cli(name, store_id, preset, project=os.environ['MINIBROWSER_PROJECT'])
+        else:
+            app_terminal.open_cli(name, store_id, preset)
         emit(done=True, cli=True, message='Запрошено открытие терминала Claude Code.')
         return
     if action == 'open-desktop' and native:

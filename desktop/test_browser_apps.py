@@ -74,6 +74,20 @@ class BrowserActions(unittest.TestCase):
         self.machine.assert_not_called()
         self.install.assert_not_called()
 
+    def test_windows_install_does_not_need_podman(self):
+        with patch.object(sys, 'platform', 'win32'), patch.object(apps.win_cli, 'install') as install:
+            self.act('install-native')
+            install.assert_called_once_with(PAIR, ANY)
+            self.assertTrue(self.output.call_args.kwargs['native'])
+            self.machine.assert_not_called()
+
+    def test_windows_native_project_and_identity_reach_terminal(self):
+        with patch.object(sys, 'platform', 'win32'), patch.dict(os.environ, MINIBROWSER_PROJECT=str(self.folder)), \
+                patch.object(apps.win_cli, 'installed', return_value=True):
+            self.act('open-native')
+        self.open_cli.assert_called_once_with('Demo', PAIR['store_id'], 'uae', native=True, project=str(self.folder))
+        self.machine.assert_not_called()
+
     def test_install_and_open_separate(self):
         with patch.object(apps.desktop, 'Desktop') as cls:
             session = cls.return_value

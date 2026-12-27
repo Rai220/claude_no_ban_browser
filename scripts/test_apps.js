@@ -120,6 +120,26 @@ function test(isMac) {
   assert.ok(!nodes.cliOpen.hidden && !nodes.cliOpen.disabled);
   click("cliOpen");
   expect({cmd: "appOpen", app: "cli"});
+  status({cli:true, native:true});
+  click("projectOpen");
+  expect();
+  click("appsAccept");
+  expect({cmd:"appOpen",app:"project"});
+  status({cli:true,native:true});
+  if (!isMac) {
+    click("nativeOpen");
+    expect();
+    assert.match(nodes.appsQuestion.textContent,/Windows/);
+    click("appsCancel");
+    expect();
+    click("nativeOpen");
+    click("appsAccept");
+    expect({cmd:"appOpen",app:"native"});
+    status({cli:true,native:false});
+    click("nativeInstall");
+    click("appsAccept");
+    expect({cmd:"appInstall",app:"native"});
+  }
 
   // Native error messages are rendered as text. Only fixed commands cross back.
   const error = "<test>Нет Python</test>";

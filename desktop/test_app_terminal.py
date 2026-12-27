@@ -53,6 +53,17 @@ class TerminalTest(unittest.TestCase):
         self.assertEqual(opts['env']['MINIBROWSER_EXPECT_STORE_ID'], STORE)
         self.assertEqual(os.environ['MINIBROWSER_EXPECT_STORE_ID'], 'stale')
 
+    def test_uses_native_windows_launcher_with_user_selected_project(self):
+        with patch.object(sys, 'platform', 'win32'), patch.object(term.sp, 'CREATE_NEW_CONSOLE', 16, create=True):
+            term.open_cli('Demo', STORE, 'uae', native=True, project=self.root)
+        argv = self.popen.call_args.args[0]
+        self.assertEqual(Path(argv[2]).name, 'win_cli.py')
+        self.assertEqual(argv[-2:], ['Demo', STORE])
+        self.assertEqual(self.popen.call_args.kwargs['env']['MINIBROWSER_PROJECT'], str(self.root))
+        self.assertNotIn('shell', self.popen.call_args.kwargs)
+        with self.assertRaises(RuntimeError):
+            term.open_cli('Demo', STORE, 'uae', native=True)
+
     def test_linux_argv_and_default_data_dir(self):
         del os.environ['MINIBROWSER_HOME'], os.environ['MINIBROWSER_CLI_DATA']
         self.which.side_effect = lambda name: '/usr/bin/konsole' if name == 'konsole' else None
