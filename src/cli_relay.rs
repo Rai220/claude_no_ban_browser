@@ -161,9 +161,18 @@ impl Relay {
                 let data = if let Some(bytes) = pending.take() {
                     bytes
                 } else {
-                    match socket.read(&mut buf) {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => buf[..n].to_vec(),
+                    loop {
+                        match socket.read(&mut buf) {
+                            Ok(0) => return,
+                            Ok(n) => break buf[..n].to_vec(),
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                                if !self.streams.lock().unwrap().contains_key(&id) {
+                                    return;
+                                }
+                            }
+                            Err(_) => return,
+                        }
                     }
                 };
                 if self.send(id, Some(data)).is_err() {
@@ -203,6 +212,9 @@ impl Relay {
             Ok(pair) if is_connect(&pair.0) => pair,
             _ => return socket.write_all(BAD),
         };
+        // On Windows shutdown() may not wake a blocking recv in another
+        // thread. Recheck the channel periodically without expiring idle streams.
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
         self.send(id | OPEN, Some(line))?;
         thread::scope(|scope| {
             let tx = thread::Builder::new().spawn_scoped(scope, || {
@@ -401,7 +413,10 @@ mod tests {
             .insert(1, Stream { data, credit });
         let worker = relay.clone();
         let session = thread::spawn(move || worker.session(1, socket, queue, granted));
-        let next = || frames.recv_timeout(Duration::from_secs(5)).unwrap();
+        #[track_caller]
+        fn next_frame(rx: &Receiver<Frame>) -> Frame {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        }
         client.set_nodelay(true).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -410,13 +425,13 @@ mod tests {
             .write_all(b"CONNECT example.org:443 HTTP/1.1\r\nX-Test: discard\r\n\r\n0")
             .unwrap();
         assert_eq!(
-            next(),
+            next_frame(&frames),
             (1 | OPEN, Some(b"CONNECT example.org:443 HTTP/1.1".to_vec()))
         );
-        assert_eq!(next(), (1, Some(vec![b'0'])));
+        assert_eq!(next_frame(&frames), (1, Some(vec![b'0'])));
         for i in 1..WINDOW {
             client.write_all(&[i as u8]).unwrap();
-            assert_eq!(next(), (1, Some(vec![i as u8])));
+            assert_eq!(next_frame(&frames), (1, Some(vec![i as u8])));
         }
         client.write_all(&[42]).unwrap();
         assert!(matches!(
@@ -424,18 +439,18 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
         relay.incoming(encode([(1, None)]).as_slice()).unwrap();
-        assert_eq!(next(), (1, Some(vec![42])));
+        assert_eq!(next_frame(&frames), (1, Some(vec![42])));
         relay
             .incoming(encode((0..BATCH).map(|_| (1, Some(vec![3])))).as_slice())
             .unwrap();
         let mut answer = [0; BATCH];
         client.read_exact(&mut answer).unwrap();
         assert_eq!(answer, [3; BATCH]);
-        assert_eq!(next(), (1, None));
+        assert_eq!(next_frame(&frames), (1, None));
         relay
             .incoming(encode([(1, Some(Vec::new()))]).as_slice())
             .unwrap();
-        assert_eq!(next(), (1, Some(Vec::new())));
+        assert_eq!(next_frame(&frames), (1, Some(Vec::new())));
         session.join().unwrap().unwrap();
     }
 }

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess as sp
 import sys
+import threading
 import time
 import uuid
 
@@ -61,6 +62,8 @@ close = api(kernel, 'CloseHandle', w.BOOL, H)
 make_job = api(kernel, 'CreateJobObjectW', H, P, P)
 set_job = api(kernel, 'SetInformationJobObject', w.BOOL, H, D, P, D)
 stop_job = api(kernel, 'TerminateJobObject', w.BOOL, H, D)
+ctrl_handler = c.WINFUNCTYPE(w.BOOL, D)
+console_hook = api(kernel, 'SetConsoleCtrlHandler', w.BOOL, ctrl_handler, w.BOOL)
 init = api(kernel, 'InitializeProcThreadAttributeList', w.BOOL, P, D, D, P)
 add = api(kernel, 'UpdateProcThreadAttribute', w.BOOL, P, D, S, P, S, P, P)
 release = api(kernel, 'DeleteProcThreadAttributeList', None, P)
@@ -160,6 +163,18 @@ class Guard:
         self.children = []
         self.granted_null = False
         self.drive = None
+        self.cleaned = threading.Event()
+        self.closing = threading.Event()
+        self.handler = None
+
+    def _window_closed(self, event):
+        if event not in (2, 5, 6):  # Close window, logoff, shutdown
+            return False
+        self.closing.set()
+        if self.job:
+            stop_job(self.job, 1)
+        self.cleaned.wait(4)
+        return False
 
     def __enter__(self):
         if c.sizeof(P) != 8 or c.sizeof(Startup) != 112 or c.sizeof(JobInfo) != 144:
@@ -178,6 +193,9 @@ class Guard:
             limits = JobInfo()
             limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             check(set_job(self.job, 9, c.byref(limits), c.sizeof(limits)))
+            if os.isatty(0):
+                self.handler = ctrl_handler(self._window_closed)
+                check(console_hook(self.handler, True))
             return self
         except BaseException:
             self.__exit__(None, None, None)
@@ -235,6 +253,14 @@ class Guard:
                 raise RuntimeError('У Windows нет доступа к NUL для Git в этом сеансе.')
 
     def __exit__(self, *_):
+        try:
+            self._cleanup()
+        finally:
+            self.cleaned.set()
+            if self.handler is not None:
+                console_hook(self.handler, False)
+
+    def _cleanup(self):
         failed = False
         if self.job:
             stop_job(self.job, 1)
@@ -262,7 +288,7 @@ class Guard:
             print('Windows не подтвердила полную очистку временных разрешений.', file=sys.stderr)
 
     def start(self, argv, cwd, env, pipes=False):
-        if not self.job or not Path(argv[0]).is_absolute():
+        if not self.job or self.closing.is_set() or not Path(argv[0]).is_absolute():
             raise ValueError('Требуется полный путь к программе и действующий AppContainer.')
         cmd = c.create_unicode_buffer(sp.list2cmdline(list(map(str, argv))))
         items = sorted(env.items(), key=lambda item: item[0].upper())
@@ -285,15 +311,27 @@ class Guard:
                 fds = [r, w_out, err.fileno()]
                 for fd in fds:
                     os.set_inheritable(fd, True)
-                handles = [msvcrt.get_osfhandle(fd) for fd in fds]
-                si.flags = 0x100  # STARTF_USESTDHANDLES
-                si.stdin, si.stdout, si.stderr = handles
-                attrs.append((0x20002, (H * len(handles))(*handles)))
+            else:
+                # An AppContainer cannot use implicit console inheritance.
+                # Pass only the interactive console handles in the allowlist.
+                fds = [0, 1, 2]
+                if not all(os.isatty(fd) for fd in fds):
+                    raise RuntimeError('Нужен интерактивный терминал Windows.')
+            handles = [msvcrt.get_osfhandle(fd) for fd in fds]
+            if not pipes:
+                for h in handles:
+                    old = os.get_handle_inheritable(h)
+                    os.set_handle_inheritable(h, True)
+                    child_fds.callback(os.set_handle_inheritable, h, old)
+            si.flags = 0x100  # STARTF_USESTDHANDLES
+            si.stdin, si.stdout, si.stderr = handles
+            attrs.append((0x20002, (H * len(handles))(*handles)))
             length = S()
-            init(None, len(attrs), 0, c.byref(length))
+            count = len(attrs)
+            init(None, count, 0, c.byref(length))
             storage = c.create_string_buffer(check(length.value))
             si.attrs = c.addressof(storage)
-            check(init(si.attrs, len(attrs), 0, c.byref(length)))
+            check(init(si.attrs, count, 0, c.byref(length)))
             child_fds.callback(release, si.attrs)
             for kind, v in attrs:
                 check(add(si.attrs, 0, kind, c.byref(v), c.sizeof(v), None, None))
@@ -302,7 +340,7 @@ class Guard:
             flags = 0x80000 | 0x400 | 0x4  # EXTENDED_STARTUPINFO, UNICODE_ENVIRONMENT, SUSPENDED
             if pipes:
                 flags |= sp.CREATE_NO_WINDOW
-            check(launch(str(argv[0]), cmd, None, None, pipes, flags, block, str(cwd),
+            check(launch(str(argv[0]), cmd, None, None, True, flags, block, str(cwd),
                          c.byref(si), c.byref(pi)))
             child_fds.callback(close, pi.thread)
             child = Child(pi.process, (inp, out))

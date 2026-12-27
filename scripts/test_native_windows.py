@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import subprocess as sp
 import sys
 import tempfile
 import threading
@@ -58,6 +59,15 @@ def smoke(binary):
             if not (project/'result.txt').is_file():
                 failures.append('powershell-project')
             test('git', shutil.which('git.exe'), '--version')
+            # The client has a TTY. It captures command results for its tools,
+            # including both stdout and stderr, unlike a bare interactive git.
+            console = guard.start([shutil.which('pwsh.exe'), '-NoProfile', '-Command',
+                "if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { exit 87 }; "
+                "Write-Host 'Interactive console ready'; "
+                "$status = git status --short 2>&1; if ($LASTEXITCODE -ne 0) {exit $LASTEXITCODE}; "
+                "Set-Content -LiteralPath git-result.txt -Value $status"], project, env, pipes=False)
+            if console.wait(30) or 'result.txt' not in (project / 'git-result.txt').read_text('utf-8'):
+                failures.append('console-' + str(console.returncode))
             child = guard.start([exe,'--win-relay'], project, env, pipes=True)
             line = child.stdout.readline(80)
             if not line.startswith(b'PORT '):
@@ -101,4 +111,17 @@ def smoke(binary):
 
 
 if __name__ == '__main__':
-    smoke(sys.argv[1])
+    if len(sys.argv) == 2:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / 'report'
+            run = sp.run([sys.executable, '-IB', __file__, sys.argv[1], result],
+                         creationflags=sp.CREATE_NEW_CONSOLE, timeout=120)
+            print(result.read_text('utf-8') if result.exists() else 'Console did not start.')
+            sys.exit(run.returncode)
+    report = Path(sys.argv[2])
+    try:
+        smoke(sys.argv[1])
+        report.write_text('PASS: AppContainer, PowerShell 7, Git, workspace, console, direct network denial, SSH bridge fixture', 'utf-8')
+    except Exception as exc:
+        report.write_text(str(exc), 'utf-8')
+        sys.exit(1)
