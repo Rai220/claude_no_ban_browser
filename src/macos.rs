@@ -1,11 +1,16 @@
-//! Интеграция с macOS: иконка приложения и вывод окна профиля на передний план.
-//! В .app-бандле иконку берёт Finder/Dock из AppIcon.icns (см. scripts/bundle.sh);
-//! при запуске «голого» бинарника ставим её сами.
+//! Finder reads the bundle icon. Set the same artwork on each running
+//! process so the launcher, profiles and standalone Desktop retain their identity.
 
-const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+pub fn set_browser_icon() {
+    set_app_icon(include_bytes!("../assets/browser-icon.png"));
+}
+
+pub fn set_desktop_icon() {
+    set_app_icon(include_bytes!("../assets/icon.png"));
+}
 
 /// Вызывать в главном потоке после создания цикла событий.
-pub fn set_app_icon() {
+fn set_app_icon(png: &[u8]) {
     use objc2::{AllocAnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
@@ -13,7 +18,7 @@ pub fn set_app_icon() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let data = NSData::with_bytes(ICON_PNG);
+    let data = NSData::with_bytes(png);
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         let app = NSApplication::sharedApplication(mtm);
         unsafe { app.setApplicationIconImage(Some(&image)) };

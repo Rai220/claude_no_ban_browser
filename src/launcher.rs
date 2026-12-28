@@ -391,7 +391,7 @@ pub fn run() -> ! {
         .build(&event_loop)
         .expect("не удалось создать окно");
 
-    crate::macos::set_app_icon();
+    crate::macos::set_browser_icon();
     if std::env::var_os("MINIBROWSER_DEBUG").is_some() {
         eprintln!("LauncherWindow");
     }

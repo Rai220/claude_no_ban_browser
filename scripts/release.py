@@ -86,6 +86,7 @@ BUNDLES = (('', 'minibrowser'), (HELPER, 'ClaudeUS'))
 
 
 def check_app(app, current):
+    icons = set()
     for relative, executable in BUNDLES:
         bundle = app / relative
         binary = bundle / 'Contents/MacOS' / executable
@@ -96,6 +97,14 @@ def check_app(app, current):
         require(info.get('CFBundleExecutable') == executable, f'Wrong CFBundleExecutable: {bundle.name}')
         require(info.get('CFBundleShortVersionString') == info.get('CFBundleVersion') == current,
                 f'Wrong macOS version: {bundle.name}')
+        icon_name = 'ClaudeUS.icns' if relative else 'BrowserIcon.icns'
+        require(info.get('CFBundleIconFile') == icon_name, f'Wrong icon setting: {bundle.name}')
+        icon = bundle / 'Contents/Resources' / icon_name
+        require(icon.is_file() and not icon.is_symlink(), f'Missing icon: {bundle.name}')
+        data = icon.read_bytes()
+        require(data[:4] == b'icns' and int.from_bytes(data[4:8], 'big') == len(data) > 8,
+                f'Invalid icon: {bundle.name}')
+        icons.add(hashlib.sha256(data).digest())
         if relative:
             require(bool(info.get('NSMicrophoneUsageDescription')), 'Desktop microphone prompt is missing')
         else:
@@ -103,6 +112,7 @@ def check_app(app, current):
         for arch in ('arm64', 'x86_64'):
             run('lipo', binary, '-verify_arch', arch)
         run('codesign', '--verify', '--all-architectures', '--deep', '--strict', bundle)
+    require(len(icons) == 2, 'Browser and Desktop icons must differ')
     binary = app / 'Contents/MacOS/minibrowser'
     actual = subprocess.check_output([binary, '--version'], text=True, timeout=20).strip()
     require(actual == f'minibrowser {current}', f'Unexpected --version output {actual!r}')

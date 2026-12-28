@@ -450,7 +450,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .with_min_inner_size(LogicalSize::new(640., 450.))
         .build(&event_loop)
         .map_err(|_| "Не удалось создать окно Claude Desktop.")?;
-    crate::macos::set_app_icon();
+    crate::macos::set_desktop_icon();
     let select = events.clone();
     let ready = events.clone();
     let picker = WebViewBuilder::new()

@@ -97,6 +97,11 @@ class ReleaseTests(unittest.TestCase):
             binary.touch()
             info = {'CFBundleExecutable': exe, 'CFBundleShortVersionString': version,
                     'CFBundleVersion': version}
+            icon = 'ClaudeUS.icns' if exe == 'ClaudeUS' else 'BrowserIcon.icns'
+            info['CFBundleIconFile'] = icon
+            assets = bundle / 'Contents/Resources'
+            assets.mkdir()
+            (assets / icon).write_bytes(b'icns' + (8 + len(exe)).to_bytes(4, 'big') + exe.encode())
             if exe == 'ClaudeUS':
                 info['NSMicrophoneUsageDescription'] = 'Voice input in Desktop'
             (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
@@ -109,6 +114,12 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(run.call_args_list, expected)
             with self.assertRaises(SystemExit):
                 release.check_app(app, 'invalid-version')
+            desktop_icon = app / release.HELPER / 'Contents/Resources/ClaudeUS.icns'
+            original = desktop_icon.read_bytes()
+            desktop_icon.write_bytes((app / 'Contents/Resources/BrowserIcon.icns').read_bytes())
+            with self.assertRaisesRegex(SystemExit, 'icons must differ'):
+                release.check_app(app, version)
+            desktop_icon.write_bytes(original)
             (app / release.HELPER / 'Contents/MacOS/ClaudeUS').unlink()
             with self.assertRaises(SystemExit):
                 release.check_app(app, version)

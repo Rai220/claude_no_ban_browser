@@ -932,7 +932,7 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         .build(&event_loop)
         .expect("не удалось создать окно");
 
-    crate::macos::set_app_icon();
+    crate::macos::set_browser_icon();
     let toolbar = {
         let ev = events.clone();
         let mut context = wry::WebContext::default();

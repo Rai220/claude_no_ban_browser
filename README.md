@@ -1,8 +1,12 @@
-# minibrowser для macOS
+<p align="center">
+  <img src="assets/mascot.png" width="160" height="160" alt="Клодик в фуражке">
+</p>
+
+<h1 align="center">minibrowser для macOS</h1>
 
 Браузер, Claude Code и Claude Desktop используют один набор SSH-профилей. Откройте профиль, проверьте страну выхода и нажмите **Приложения** справа от вкладок. Войти в аккаунт и настроить рабочие файлы можно отдельно для каждого клиента.
 
-**[Скачать для Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.6/minibrowser-1.0.6-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.6/minibrowser-1.0.6-macos-universal.zip.sha256) · [Все выпуски](https://github.com/Rai220/claude_no_ban_browser/releases) · [История изменений](CHANGELOG.md)
+**[Скачать для Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.7/minibrowser-1.0.7-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.7/minibrowser-1.0.7-macos-universal.zip.sha256) · [Все выпуски](https://github.com/Rai220/claude_no_ban_browser/releases) · [История изменений](CHANGELOG.md)
 
 **При обновлении с v1.0.0** закройте приложения и замените `minibrowser.app`. В прежнем SSH-профиле выберите **Приложения → Claude Desktop → Обновить…**. Это добавит звуковые устройства даже при той же версии клиента Claude. Запустите Desktop из этой панели и обновите ярлык в Dock, если он указывает на «Claude Desktop — Окно».
 
@@ -24,7 +28,7 @@
 
    ```sh
    cd ~/Downloads
-   shasum -a 256 -c minibrowser-1.0.6-macos-universal.zip.sha256
+   shasum -a 256 -c minibrowser-1.0.7-macos-universal.zip.sha256
    ```
 
 2. Распакуйте архив и перенесите **minibrowser.app целиком** в `/Applications`. Внутри находится отдельное приложение для окна Desktop. Откройте minibrowser.

@@ -1,5 +1,15 @@
 # История изменений
 
+## v1.0.7
+
+**[Скачать для macOS 14+ · Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.7/minibrowser-1.0.7-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.7/minibrowser-1.0.7-macos-universal.zip.sha256)
+
+У minibrowser и Claude Desktop теперь разные значки в Finder и Dock. На значке браузера Клодик стоит на Земле. У Claude Desktop остался прежний значок со светлым фоном.
+
+В сборку вошли [изменения v1.0.6](https://github.com/Rai220/claude_no_ban_browser/releases/tag/v1.0.6) — SSH для всех разрешённых внешних соединений клиентов, Retina, вставка картинок, звук, голосовой ввод и закрытие окна по крестику.
+
+Если обновляетесь с v1.0.0, после замены `minibrowser.app` откройте прежний SSH-профиль и выберите **Приложения → Claude Desktop → Обновить…** для установки звуковых устройств. При обновлении с v1.0.6 пересобирать контейнер не требуется.
+
 ## v1.0.6
 
 **[Скачать для macOS 14+ · Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.6/minibrowser-1.0.6-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.6/minibrowser-1.0.6-macos-universal.zip.sha256)
