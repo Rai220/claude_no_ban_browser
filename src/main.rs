@@ -1,5 +1,5 @@
 //! minibrowser for macOS. The same signed program handles the browser, terminal
-//! and graphical client. Only Linux guests run the vendor packages.
+//! and graphical client. Claude Code runs natively, Desktop uses a Linux guest.
 
 #[cfg(not(target_os = "macos"))]
 compile_error!("minibrowser requires macOS 14 or newer");
@@ -13,6 +13,7 @@ mod mac_viewer;
 mod mac_cli;
 mod mac_desktop;
 mod mac_session;
+mod mac_setup;
 mod mac_view;
 mod mac_tools;
 mod browser;
@@ -86,7 +87,8 @@ minibrowser --profile ИМЯ [URL]   сразу открыть профиль
 minibrowser --profile ИМЯ --proxy URL [--preset КОД]
                                   создать профиль (или сменить его прокси/страну)
 minibrowser --list-profiles | --list-presets | --version
-minibrowser --cli ИМЯ [--project ПУТЬ] [--] [параметры CLI]
+minibrowser --cli ИМЯ [--project ПУТЬ] [--] [параметры Claude Code для macOS]
+minibrowser --create-command ИМЯ [КОМАНДА]  создать команду в ~/.local/bin
 minibrowser --desktop-window       открыть окно выбора SSH-профиля
 minibrowser --desktop-install ИМЯ  установить или обновить Desktop через SSH
 minibrowser --desktop-check-update ИМЯ   проверить версию Desktop через SSH

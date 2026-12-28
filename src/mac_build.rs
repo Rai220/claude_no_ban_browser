@@ -1,4 +1,4 @@
-//! Debian layers for both clients. Only Context::download can access the network.
+//! Debian layers for Desktop. Only Context::download can access the network.
 //! APT verifies the signed distribution metadata inside a networkless Podman build.
 use crate::apps::Context;
 use sha2::{Digest, Sha256};
@@ -350,14 +350,11 @@ pub fn audio_layer(ctx: &Context, image: &str) -> Result<String, String> {
 }
 
 pub fn ensure(ctx: &Context, base_tag: &str, recipe: &str) -> Result<(), String> {
-    if !matches!(
-        base_tag,
-        "localhost/minibrowser-cli-base:1" | "localhost/claude-us-base:1"
-    ) {
+    if base_tag != "localhost/claude-us-base:1" {
         return Err("Неизвестный базовый образ Podman.".into());
     }
     ctx.check()?;
-    let arch = ctx.arch();
+    let arch = ctx.arch()?;
     let (revision, root_hash) = rootfs(arch)?;
     let recipe = recipe.replace("\r\n", "\n");
     let digest = fingerprint(root_hash, &recipe);
@@ -390,7 +387,7 @@ pub fn ensure(ctx: &Context, base_tag: &str, recipe: &str) -> Result<(), String>
 }
 
 fn fetch_indices(ctx: &Context, plan: &Path) -> Result<(), String> {
-    let arch = ctx.arch();
+    let arch = ctx.arch()?;
     let index = format!("main/binary-{arch}/Packages.xz");
     for suite in SUITES {
         let name = suite.rsplit('/').next().unwrap();
@@ -443,18 +440,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_cache_and_recipe() {
-        let recipe = "# Template for desktop/deps.py only. No remote FROM or networked apt.\nFROM scratch\nRUN apt-get install -y --no-install-recommends \\\n    ca-certificates curl git gpg gpgv iproute2 libstdc++6 python3 ripgrep tzdata && \\\n    rm -rf /var/lib/apt/lists/* && useradd -m -u 1000 -s /bin/bash claude && \\\n    install -d -o 1000 -g 1000 /opt/cli /project\n";
-        assert_eq!(
-            fingerprint(rootfs("arm64").unwrap().1, recipe),
-            "7166b91ad5732768354656eb216b71d66f72ddca48af8c28e9650201919b6e35"
-        );
-        assert_eq!(
-            fingerprint(rootfs("amd64").unwrap().1, recipe),
-            "1b1a27dde61b1d59219cbec1b50f6c35cc78b4c74d63fa0b5b0fff78cd80c007"
+    fn desktop_cache_and_recipe() {
+        let recipe = include_str!("../desktop/Containerfile.base");
+        let arm = fingerprint(rootfs("arm64").unwrap().1, recipe);
+        assert_ne!(arm, fingerprint(rootfs("amd64").unwrap().1, recipe));
+        assert_ne!(
+            arm,
+            fingerprint(rootfs("arm64").unwrap().1, &recipe.replace("pulseaudio", ""))
         );
         assert!(rootfs("other").is_err());
-        assert!(recipe_parts(recipe).unwrap().0.contains("libstdc++6"));
+        assert!(recipe_parts(recipe).unwrap().0.contains("pulseaudio"));
         assert!(recipe_parts(&recipe.replace("curl", "a;touch")).is_err());
         assert!(cached(
             br#"[{"Labels":{"local.minibrowser.offline-base":"valid"}}]"#,

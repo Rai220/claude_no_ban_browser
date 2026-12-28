@@ -36,7 +36,7 @@ const DENY: &[&str] = &[
 const VENDOR_TEST: &str = "https://downloads.claude.ai/claude-desktop/key.asc";
 const EXTERNAL_TEST: &str = "https://example.com/";
 
-fn destination(line: &[u8]) -> io::Result<(String, u16)> {
+pub(crate) fn destination(line: &[u8]) -> io::Result<(String, u16)> {
     let s = std::str::from_utf8(line).map_err(|_| invalid())?;
     let rest = s.strip_prefix("CONNECT ").ok_or_else(invalid)?;
     let (authority, http) = rest.split_once(' ').ok_or_else(invalid)?;
@@ -64,14 +64,14 @@ fn destination(line: &[u8]) -> io::Result<(String, u16)> {
     Ok((host, port))
 }
 
-struct TunnelStream<'a> {
+pub(crate) struct TunnelStream<'a> {
     ctx: &'a Context,
     local: u16,
-    socket: TcpStream,
+    pub(crate) socket: TcpStream,
 }
 
 impl<'a> TunnelStream<'a> {
-    fn open(ctx: &'a Context, host: &str, port: u16) -> io::Result<Self> {
+    pub(crate) fn open(ctx: &'a Context, host: &str, port: u16) -> io::Result<Self> {
         let local = ctx.port().map_err(|_| invalid())?;
         let socket = connect_socks(local, host, port)?;
         let stream = Self { ctx, local, socket };
@@ -81,7 +81,7 @@ impl<'a> TunnelStream<'a> {
 
     // A shared SSH process may outlive this particular profile's authorization.
     // Stop forwarding existing streams too if the lease is blocked or replaced.
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.ctx.port() != Ok(self.local) {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -403,13 +403,6 @@ impl Mount {
         }
     }
 }
-// Only the process capabilities and user namespace depend on the client.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Client {
-    Desktop,
-    Cli,
-}
-
 /// Long-lived Podman exec. Closing stdin also releases its guest-side helper.
 pub(crate) struct ExecPipe(pub Child);
 
@@ -502,7 +495,6 @@ impl Guest {
         ctx: Arc<Context>,
         image: &str,
         name: &str,
-        client: Client,
         mounts: &[Mount],
         extra: &[String],
     ) -> Result<Self> {
@@ -534,12 +526,8 @@ impl Guest {
         .arg(format!("--label=local.minibrowser.session={mark}"))
         .arg(format!("--tz={zone}"))
         .arg(format!("--env=TZ={zone}"));
-        if client == Client::Cli {
-            cmd.arg("--user=1000:1000");
-        } else {
-            cmd.args(["--cap-add=SYS_CHROOT", "--shm-size=512m", "--pids-limit=1024"]);
-        }
-        if client == Client::Cli || mounts.iter().any(|m| m.bind) {
+        cmd.args(["--cap-add=SYS_CHROOT", "--shm-size=512m", "--pids-limit=1024"]);
+        if mounts.iter().any(|m| m.bind) {
             cmd.arg("--userns=keep-id:uid=1000,gid=1000");
         }
         if !mounts.iter().any(|m| m.dest == "/home/claude") {

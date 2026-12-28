@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub type Result<T> = std::result::Result<T, String>;
 pub type Reporter = Arc<dyn Fn(&str, Option<u64>, Option<u64>) + Send + Sync>;
 const CMD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-const VM: &str = "podman-machine-default";
+pub(crate) const VM: &str = "podman-machine-default";
 const OFFLINE: &str = "Нет подтверждённого SSH-соединения. Прямой выход заблокирован.";
 pub const WINDOW: &str = "Claude Desktop";
 
@@ -61,7 +61,7 @@ pub fn lock(path: &Path) -> Result<File> {
     Ok(f)
 }
 
-fn quiet(cmd: &mut Command) -> &mut Command {
+pub(crate) fn quiet(cmd: &mut Command) -> &mut Command {
     cmd.env("PATH", CMD_PATH)
         .env_remove("TZ")
         .env_remove(crate::ENV_IDENTITY);
@@ -78,7 +78,7 @@ fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn machine_info(bin: &Path) -> Result<Value> {
+pub(crate) fn machine_info(bin: &Path) -> Result<Value> {
     let output = quiet(&mut Command::new(bin))
         .args(["machine", "inspect", VM])
         .stdin(Stdio::null())
@@ -86,9 +86,18 @@ fn machine_info(bin: &Path) -> Result<Value> {
         .map_err(|_| "Podman недоступен.")?;
     let data: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
     if !output.status.success() || data[0]["Name"] != VM || data[0]["Rootful"] != false {
-        return Err("Нужна локальная машина podman-machine-default без прав root. Создайте её через podman machine init --rootful=false.".into());
+        return Err(
+            "Нужна машина podman-machine-default в режиме rootless. Существующие машины не изменены.".into(),
+        );
     }
     Ok(data[0].clone())
+}
+
+pub(crate) fn podman_bin() -> Option<PathBuf> {
+    CMD_PATH
+        .split(':')
+        .map(|d| Path::new(d).join("podman"))
+        .find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
 }
 
 struct Machine {
@@ -114,11 +123,7 @@ impl Machine {
     }
 
     fn start() -> Result<Self> {
-        let bin = CMD_PATH
-            .split(':')
-            .map(|d| Path::new(d).join("podman"))
-            .find(|p| p.is_file())
-            .ok_or("Установите Podman для macOS.")?;
+        let bin = podman_bin().ok_or("Установите Podman для macOS.")?;
         let mut machine = machine_info(&bin)?;
         if machine["State"] == "stopped" {
             let r = quiet(&mut Command::new(&bin))
@@ -237,7 +242,7 @@ impl Drop for Lease {
 #[derive(Clone)]
 pub struct Context {
     pub profile: Profile,
-    machine: Arc<Machine>,
+    machine: Option<Arc<Machine>>,
     lease: Arc<Mutex<Option<Lease>>>,
     reporter: Reporter,
     last: Arc<Mutex<Option<(String, Instant)>>>,
@@ -245,30 +250,42 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(profile: Profile, online: bool, reporter: Reporter) -> Result<Self> {
-        Self::cancellable(profile, online, reporter, Arc::new(AtomicBool::new(false)))
+    pub fn native(profile: Profile, reporter: Reporter) -> Result<Self> {
+        Self::connect(profile, reporter, Arc::new(AtomicBool::new(false)))
     }
-    pub fn cancellable(
+
+    pub fn desktop(profile: Profile, reporter: Reporter, setup: bool) -> Result<Self> {
+        Self::desktop_session(profile, reporter, Arc::new(AtomicBool::new(false)), setup)
+    }
+
+    pub fn desktop_session(
         profile: Profile,
-        online: bool,
         reporter: Reporter,
         cancelled: Arc<AtomicBool>,
+        setup: bool,
     ) -> Result<Self> {
+        let mut ctx = Self::connect(profile, reporter, cancelled)?;
+        if setup {
+            crate::mac_setup::ensure(&ctx, crate::mac_setup::Target::Desktop)?;
+        }
+        ctx.status("Проверяю Podman…");
+        ctx.machine = Some(Arc::new(Machine::start()?));
+        Ok(ctx)
+    }
+
+    fn connect(profile: Profile, reporter: Reporter, cancelled: Arc<AtomicBool>) -> Result<Self> {
         if !desktop_tunnel::unchanged(&profile) {
             return Err("Требуется действующий SSH-профиль.".into());
         }
-        reporter("Проверяю Podman…", None, None);
         let ctx = Self {
             profile,
-            machine: Arc::new(Machine::start()?),
+            machine: None,
             lease: Arc::new(Mutex::new(None)),
             reporter,
             last: Arc::new(Mutex::new(None)),
             cancelled,
         };
-        if online {
-            ctx.reconnect()?;
-        }
+        ctx.reconnect()?;
         Ok(ctx)
     }
     pub fn reconnect(&self) -> Result<()> {
@@ -301,11 +318,16 @@ impl Context {
         }
         Ok(())
     }
-    pub fn arch(&self) -> &str {
-        &self.machine.arch
+    fn desktop_machine(&self) -> Result<&Machine> {
+        self.machine
+            .as_deref()
+            .ok_or_else(|| "Podman используется только для Claude Desktop.".into())
+    }
+    pub fn arch(&self) -> Result<&str> {
+        Ok(&self.desktop_machine()?.arch)
     }
     pub fn podman(&self) -> Result<Command> {
-        self.machine.command()
+        self.desktop_machine()?.command()
     }
     pub fn zone(&self) -> Result<String> {
         desktop_tunnel::choice(&self.profile)
@@ -626,6 +648,8 @@ pub fn install_desktop(ctx: &Context) -> Result<()> {
 pub fn handle(args: &[String]) -> Option<Result<i32>> {
     match args.first().map(String::as_str) {
         Some("--cli") => Some(crate::mac_cli::main(&args[1..])),
+        Some("--create-command") => Some(crate::mac_cli::wrappers::create_from_args(&args[1..])),
+        Some("--cli-network-probe") if args.len() == 1 => Some(crate::mac_cli::proxy::probe_direct()),
         Some("--desktop-mic-check") if args.len() == 1 => Some(crate::mac_view::mic_check().map(|_| 0)),
         Some("--desktop-backend") => Some(crate::mac_session::run(&args[1..]).map(|_| 0)),
         // The microphone usage description and grant belong to Claude Desktop only.
@@ -642,8 +666,8 @@ pub fn handle(args: &[String]) -> Option<Result<i32>> {
                 return Err("Укажите имя SSH-профиля.".into());
             }
             let profile = Profile::load(args.get(1).ok_or("Укажите имя SSH-профиля.")?)?;
-            let ctx = Context::new(profile, true, terminal_reporter())?;
             if args[0] == "--desktop-check-update" {
+                let ctx = Context::desktop(profile, terminal_reporter(), false)?;
                 let active = crate::mac_desktop::resolve(&ctx, &resources()?)?
                     .map(|(_, v)| v)
                     .unwrap_or_default();
@@ -653,6 +677,7 @@ pub fn handle(args: &[String]) -> Option<Result<i32>> {
                     if active.is_empty() { "—" } else { &active }
                 );
             } else {
+                let ctx = Context::desktop(profile, terminal_reporter(), true)?;
                 install_desktop(&ctx)?;
             }
             Ok(0)

@@ -295,6 +295,14 @@ impl App {
                     .map_err(|_| INVALID)?;
                 self.profile_rows = rows;
             }
+            "SETUP" if self.display.is_none() => {
+                let choice = ask(
+                    "Установить недостающие компоненты Desktop?",
+                    "Проверим Podman и GnuPG. Если нужно, установим их через Homebrew и создадим локальную машину Podman без прав root. Если Homebrew нет, его установщик откроется в Терминале.",
+                    &["Отмена", "Продолжить"],
+                );
+                return Ok(Some(if choice == 1 { "prepare" } else { "skip" }.into()));
+            }
             "UPDATE" if self.display.is_none() => return offer(arg).map(Some),
             "PROFILE" => {
                 crate::profile::validate_name(arg)?;

@@ -2,8 +2,5 @@
 *
 !.gitignore
 !README.md
-!Containerfile
-!guest.py
 !claude_us
 !claude_uae
-!Containerfile.base

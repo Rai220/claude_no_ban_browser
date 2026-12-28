@@ -1,9 +1,0 @@
-FROM localhost/minibrowser-cli-base:1
-COPY bridge.py check.py guest.py /opt/
-ENV HOME=/home/claude CLAUDE_CONFIG_DIR=/home/claude/.claude LANG=C.UTF-8 \
-    HTTP_PROXY=http://127.0.0.1:17841 HTTPS_PROXY=http://127.0.0.1:17841 \
-    http_proxy=http://127.0.0.1:17841 https_proxy=http://127.0.0.1:17841 \
-    NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1 DISABLE_AUTOUPDATER=1
-USER 1000:1000
-WORKDIR /home/claude
-ENTRYPOINT ["/usr/bin/python3", "-IB", "/opt/bridge.py"]

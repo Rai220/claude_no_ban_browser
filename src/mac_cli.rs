@@ -1,184 +1,34 @@
-//! Claude Code lives only in the Linux guest. The host owns the SSH lease,
-//! validates the pinned image, and forwards terminal file descriptors.
+//! Native Claude Code. Profile settings and version pins stay independent
+//! from other Claude installations. Desktop alone uses Podman.
+mod install;
+pub(crate) mod proxy;
+pub(crate) mod wrappers;
+
 use crate::apps::{self, Context, Result};
-use crate::guest::{Client, Guest, Mount, is_id};
 use crate::profile::{self, Profile};
-use sha2::{Digest, Sha256};
+use proxy::Proxy;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, IsTerminal, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TERMINAL: &str = "Claude Code — Терминал";
-const BASE: &str = "localhost/minibrowser-cli-base:1";
-const IMAGE: &str = "localhost/minibrowser-cli:1";
-const RECIPE: &str = include_str!("../cli/Containerfile.base");
-const INPUTS: &[(&str, &str)] = &[
-    ("Containerfile", include_str!("../cli/Containerfile")),
-    ("guest.py", include_str!("../cli/guest.py")),
-    ("check.py", include_str!("../desktop/guest/check.py")),
-    ("bridge.py", include_str!("../desktop/guest/bridge.py")),
-];
-const GUEST: [&str; 3] = ["/usr/bin/python3", "-IB", "/opt/guest.py"];
-const BAD_PIN: &str = "Не удалось проверить локальный образ Claude Code.";
-const FAILED: &str = "Не удалось запустить Claude Code в изолированном контейнере.";
-const MISSING: &str = "Установите Claude Code в minibrowser или используйте --update.";
-const USAGE: &str = "minibrowser --cli ИМЯ [--project КАТАЛОГ | --project-ro КАТАЛОГ] [--] [аргументы Claude Code]\nminibrowser --cli ИМЯ --network-test | --check-update | --update | --install ВЕРСИЯ";
+const USAGE: &str = "minibrowser --cli ИМЯ [--project ПАПКА] [--local-port ПОРТ] [--] [аргументы Claude Code]\nminibrowser --cli ИМЯ --network-test | --check-update | --update | --install ВЕРСИЯ";
+const MISSING: &str =
+    "Claude Code для macOS не найден. Нажмите «Установить…» в minibrowser или запустите команду с --update.";
 
 fn directory() -> PathBuf {
-    profile::base_dir().join("cli")
+    profile::base_dir().join("native-cli")
 }
-
-fn recipe_id() -> String {
-    let mut hash = Sha256::new();
-    for (name, content) in std::iter::once(&("Containerfile.base", RECIPE)).chain(INPUTS) {
-        hash.update(name.as_bytes());
-        hash.update([0]);
-        hash.update(content.replace("\r\n", "\n").as_bytes());
-        hash.update([0]);
-    }
-    let id = format!("{:x}", hash.finalize());
-    // The historical fingerprint included host-side deps.py. Only allow this
-    // exception for this protocol-compatible guest with the host half removed.
-    if id == "ff36d5667c3679a92f477ed62ecbe7ac88c794ca36c73cd7c0ebdf600bc7b931" {
-        "b501337272834806b2503ace623b66b00e4cbf5974e5a5519606ab1c495196c2".into()
-    } else {
-        id
-    }
+fn profile_dir(p: &Profile) -> Result<PathBuf> {
+    Ok(directory().join(uuid::Uuid::from_bytes(p.store_identifier()?).simple().to_string()))
 }
-
-fn image_id(ctx: &Context) -> Result<Option<String>> {
-    let file = directory().join("image-id");
-    let input = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&file)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(BAD_PIN.into()),
-    };
-    let meta = input.metadata().map_err(|_| BAD_PIN)?;
-    // SAFETY: geteuid takes no arguments.
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(BAD_PIN.into());
-    }
-    let mut text = String::new();
-    input.take(256).read_to_string(&mut text).map_err(|_| BAD_PIN)?;
-    let mut lines = text.lines();
-    let id = lines.next().unwrap_or("");
-    if lines.next() != Some(recipe_id().as_str()) || lines.next().is_some() {
-        return Ok(None);
-    }
-    if !is_id(id) {
-        return Err(BAD_PIN.into());
-    }
-    if exists(ctx, "image", id)? {
-        Ok(Some(id.to_owned()))
-    } else {
-        Ok(None)
-    }
-}
-
-fn exists(ctx: &Context, kind: &str, name: &str) -> Result<bool> {
-    let result = ctx
-        .podman()?
-        .args([kind, "exists", name])
-        .output()
-        .map_err(|_| BAD_PIN)?;
-    match result.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(BAD_PIN.into()),
-    }
-}
-
-fn prepare(ctx: &Context, allow: impl FnOnce() -> bool) -> Result<String> {
-    if let Some(id) = image_id(ctx)? {
-        return Ok(id);
-    }
-    if !allow() {
-        return Err(MISSING.into());
-    }
-    let dir = directory();
-    apps::private(&dir)?;
-    let _lock = apps::lock(&dir.join("install.lock"))?;
-    if let Some(id) = image_id(ctx)? {
-        return Ok(id);
-    }
-    crate::mac_build::ensure(ctx, BASE, RECIPE)?;
-    let temp = tempfile::tempdir().map_err(|_| BAD_PIN)?;
-    for (name, text) in INPUTS {
-        let path = temp.path().join(name);
-        fs::write(&path, text.replace("\r\n", "\n")).map_err(|_| BAD_PIN)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).map_err(|_| BAD_PIN)?;
-    }
-    ctx.status("Собираю окружение Claude Code…");
-    ctx.build(temp.path(), IMAGE)?;
-    let output = ctx
-        .podman()?
-        .args(["image", "inspect", "--format", "{{.Id}}", IMAGE])
-        .output()
-        .map_err(|_| BAD_PIN)?;
-    let digest = String::from_utf8_lossy(&output.stdout);
-    let id = digest.trim().trim_start_matches("sha256:");
-    if !output.status.success() || !is_id(id) {
-        return Err(BAD_PIN.into());
-    }
-    crate::vault::write_private(
-        &dir.join("image-id"),
-        format!("{id}\n{}\n", recipe_id()).as_bytes(),
-    )?;
-    Ok(id.to_owned())
-}
-
-/// The status panel need not acquire SSH or run the vendor binary. Only check
-/// the presence of the pinned distribution using the read-only guest script.
-pub fn installed(ctx: &Context) -> Result<bool> {
-    let Some(id) = image_id(ctx)? else {
-        return Ok(false);
-    };
-    let dist = format!("mb-cli-{}-dist", ctx.uid()?);
-    if !exists(ctx, "volume", &dist)? {
-        return Ok(false);
-    }
-    let result = ctx
-        .podman()?
-        .args([
-            "run",
-            "--rm",
-            "--pull=never",
-            "--network=none",
-            "--http-proxy=false",
-            "--read-only",
-            "--cap-drop=all",
-            "--security-opt=no-new-privileges",
-            "--userns=keep-id:uid=1000,gid=1000",
-            "--user=1000:1000",
-        ])
-        .arg(format!("--volume={dist}:/opt/cli:ro"))
-        .args([
-            "--entrypoint=/usr/bin/python3",
-            &id,
-            "-IB",
-            "-c",
-            "import sys; sys.path.insert(0,'/opt'); import guest; sys.exit(not guest.installed())",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| BAD_PIN)?;
-    match result.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(BAD_PIN.into()),
-    }
+pub fn installed(p: &Profile) -> bool {
+    install::current(p).is_ok_and(|state| state.is_some())
 }
 
 #[derive(Debug, PartialEq)]
@@ -193,7 +43,8 @@ enum Action {
 struct Options {
     name: String,
     store: Option<String>,
-    project: Option<(String, bool)>,
+    project: Option<String>,
+    local_ports: Vec<u16>,
     action: Action,
 }
 
@@ -211,11 +62,11 @@ fn version(v: &str) -> Option<[u32; 3]> {
 }
 
 fn project_path(path: &Path) -> Result<String> {
-    let bad = "Выберите отдельную рабочую папку без запятых и кавычек.";
+    let bad = "Выберите отдельную рабочую папку.";
     let folder = path.canonicalize().map_err(|_| bad)?;
     let home = dirs::home_dir().ok_or(bad)?.canonicalize().map_err(|_| bad)?;
     let text = folder.to_str().ok_or(bad)?;
-    if !folder.is_dir() || home.starts_with(&folder) || text.contains([',', '"', '\n', '\r']) {
+    if !folder.is_dir() || home.starts_with(&folder) || text.contains(['\n', '\r']) {
         return Err(bad.into());
     }
     Ok(text.into())
@@ -226,9 +77,10 @@ fn options(args: &[String]) -> Result<Options> {
     profile::validate_name(name)?;
     let mut store = None;
     let mut project = None;
+    let mut local_ports = Vec::new();
     while matches!(
         rest.first().map(String::as_str),
-        Some("--store-id" | "--project" | "--project-ro")
+        Some("--store-id" | "--project" | "--project-ro" | "--local-port")
     ) {
         let [flag, value, tail @ ..] = rest else {
             return Err(USAGE.into());
@@ -237,8 +89,23 @@ fn options(args: &[String]) -> Result<Options> {
             "--store-id" if store.is_none() && uuid::Uuid::parse_str(value).is_ok() => {
                 store = Some(value.clone())
             }
-            "--project" | "--project-ro" if !value.is_empty() && project.is_none() => {
-                project = Some((project_path(Path::new(value))?, flag == "--project"))
+            "--project-ro" => {
+                return Err(
+                    "У нативного CLI нет режима монтирования только для чтения. Запуск отменён.".into(),
+                );
+            }
+            "--project" if !value.is_empty() && project.is_none() => {
+                project = Some(project_path(Path::new(value))?)
+            }
+            "--local-port" if local_ports.len() < 32 => {
+                let port = value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p != 0)
+                    .ok_or("Укажите TCP-порт localhost от 1 до 65535.")?;
+                if !local_ports.contains(&port) {
+                    local_ports.push(port);
+                }
             }
             _ => return Err(USAGE.into()),
         }
@@ -255,13 +122,14 @@ fn options(args: &[String]) -> Result<Options> {
         Some("--") => Action::Run(rest[1..].to_vec()),
         _ => Action::Run(rest.to_vec()),
     };
-    if project.is_some() && !matches!(action, Action::Run(_)) {
+    if (project.is_some() || !local_ports.is_empty()) && !matches!(action, Action::Run(_)) {
         return Err(USAGE.into());
     }
     Ok(Options {
         name: name.clone(),
         store,
         project,
+        local_ports,
         action,
     })
 }
@@ -281,213 +149,97 @@ fn confirm(text: &str) -> bool {
         && matches!(answer.trim().to_lowercase().as_str(), "да" | "д" | "yes" | "y")
 }
 
-fn start(ctx: Arc<Context>, image: &str, mode: &Action, project: Option<&(String, bool)>) -> Result<Guest> {
-    let name = format!("mb-cli-{}", ctx.uid()?);
-    let mut mounts = Vec::new();
-    if !matches!(mode, Action::Test) {
-        mounts.push(Mount::volume(
-            format!("{name}-dist"),
-            "/opt/cli",
-            matches!(mode, Action::Install(_) | Action::Update),
-        ));
-    }
-    if matches!(mode, Action::Run(_)) {
-        mounts.push(Mount::volume(format!("{name}-home"), "/home/claude", true));
-        if let Some((path, write)) = project {
-            mounts.push(Mount::bind(path.clone(), "/project", *write));
-        }
-    }
-    let name = if matches!(mode, Action::Test) {
-        format!("{name}-check")
-    } else {
-        name
-    };
-    Guest::start(ctx, image, &name, Client::Cli, &mounts, &[])
+pub fn install(ctx: &Context) -> Result<String> {
+    install::change(ctx, None, false)
 }
 
-fn metadata(guest: &Guest, what: &str) -> Result<Option<String>> {
-    guest.ctx.check()?;
-    let value = guest.output(&[GUEST[0], GUEST[1], GUEST[2], what])?;
-    if what == "current" && value == "-" {
-        return Ok(None);
+fn execute(
+    ctx: Arc<Context>,
+    binary: &Path,
+    project: Option<&str>,
+    args: &[String],
+    local_ports: &[u16],
+) -> Result<i32> {
+    let base = profile_dir(&ctx.profile)?;
+    let config = base.join("config");
+    apps::private(&base)?;
+    apps::private(&config)?;
+    let relay = Proxy::start(ctx.clone())?;
+    relay.preflight(&ctx, &config)?;
+    let login = matches!(args,[a,b,..] if a=="auth" && b=="login");
+    let mut cmd = relay.sandbox(&config, &ctx.zone()?, login, local_ports)?;
+    cmd.arg(binary).args(args);
+    if let Some(path) = project {
+        cmd.current_dir(path).env("PWD", path);
     }
-    version(&value).ok_or("Некорректный номер версии Claude Code.")?;
-    Ok(Some(value))
-}
-
-fn wait(guest: &mut Guest, child: &mut Child) -> Result<i32> {
-    loop {
-        if !guest.alive() || guest.ctx.check().is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Сеанс Claude Code остановлен из-за потери SSH или локального канала.".into());
-        }
-        if let Some(status) = child.try_wait().map_err(|_| FAILED)? {
-            return Ok(status.code().unwrap_or(1));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-fn progress(line: &str) -> Option<(u64, Option<u64>)> {
-    let mut fields = line.strip_prefix("MB-CLI ")?.split(' ');
-    let n = fields.next()?.parse::<u64>().ok()?;
-    let total = fields.next()?.parse::<u64>().ok()?;
-    if fields.next().is_some() || n > 1 << 30 || total > 1 << 30 || (total > 0 && total < n) {
-        return None;
-    }
-    Some((n, (total > 0).then_some(total)))
-}
-
-fn install_version(guest: &mut Guest, release: &str) -> Result<()> {
-    version(release).ok_or(USAGE)?;
-    guest.ctx.check()?;
-    guest
-        .ctx
-        .status("Проверка подписи и установка Claude Code через SSH…");
-    let mut child = guest
-        .exec(false)?
-        .args(GUEST)
-        .args(["install", release, "--progress"])
-        .stdout(Stdio::piped())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+    let mut child = cmd
         .spawn()
-        .map_err(|_| FAILED)?;
-    let pipe = child.stdout.take().ok_or(FAILED)?;
-    let ctx = guest.ctx.clone();
-    let label = format!("Claude Code {release}");
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(pipe).lines().map_while(std::result::Result::ok) {
-            if let Some((n, size)) = progress(&line) {
-                ctx.progress(&label, n, size);
+        .map_err(|_| "Не удалось запустить нативный Claude Code в песочнице macOS.")?;
+    let mut offline = None;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|_| "Не удалось проверить процесс Claude Code.")?
+        {
+            return Ok(status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1)));
+        }
+        if ctx.port().is_err() {
+            if offline.is_none() {
+                eprintln!("Нет SSH. Внешние соединения заблокированы, жду восстановления…");
             }
+            let lost = offline.get_or_insert_with(Instant::now);
+            if lost.elapsed() > Duration::from_secs(120) || !crate::desktop_tunnel::unchanged(&ctx.profile) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Подключение SSH недоступно или профиль изменён. Claude Code остановлен.".into());
+            }
+        } else if offline.take().is_some() {
+            eprintln!("SSH восстановлен.");
         }
-    });
-    let code = wait(guest, &mut child);
-    let _ = reader.join();
-    if code? != 0 || metadata(guest, "current")?.as_deref() != Some(release) {
-        return Err("Проверка выпуска или установка Claude Code не завершена.".into());
+        std::thread::sleep(Duration::from_millis(250));
     }
-    guest.ctx.status("Claude Code установлен и проверен.");
-    Ok(())
-}
-
-// Use a temporary guest home, never a user's session, when checking, downloading
-// or testing a candidate. The guest switches pins only after signature, hash,
-// HTTPS preflight and a successful invocation of the candidate's --version.
-fn update(ctx: Arc<Context>, image: &str, mode: &Action) -> Result<()> {
-    let auto = matches!(mode, Action::Run(_));
-    let mut guest = start(
-        ctx.clone(),
-        image,
-        if auto { &Action::Update } else { mode },
-        None,
-    )?;
-    if let Action::Install(v) = mode {
-        return install_version(&mut guest, v);
-    }
-    let current = metadata(&guest, "current")?;
-    ctx.status("Проверяю доступный выпуск Claude Code через SSH…");
-    let latest = match metadata(&guest, "latest") {
-        Ok(Some(v)) => v,
-        _ if auto && current.is_some() => {
-            ctx.status("Не удалось проверить обновление. Открываю установленную версию.");
-            return ctx.check();
-        }
-        _ => return Err("Не удалось получить подписанный манифест Claude Code через SSH.".into()),
-    };
-    if matches!(mode, Action::Check) {
-        println!(
-            "Claude Code · установлено {}, доступно {latest}",
-            current.as_deref().unwrap_or("—")
-        );
-        return Ok(());
-    }
-    if current.as_deref().and_then(version) >= version(&latest) {
-        ctx.status("Установлена актуальная версия Claude Code.");
-        return Ok(());
-    }
-    if auto {
-        let action = if current.is_some() {
-            format!("Обновить Claude Code до {latest}")
-        } else {
-            format!("Установить Claude Code {latest}")
-        };
-        if !confirm(&format!("{action} через SSH «{}»?", ctx.profile.name)) {
-            return if current.is_some() {
-                Ok(())
-            } else {
-                Err("Установка отменена.".into())
-            };
-        }
-    }
-    match install_version(&mut guest, &latest) {
-        Err(_) if auto && current.is_some() => {
-            ctx.status("Обновление не завершено. Повторно проверю установленную версию.");
-            ctx.check()
-        }
-        result => result,
-    }
-}
-
-pub fn install(ctx: Arc<Context>) -> Result<()> {
-    ctx.check()?;
-    let image = prepare(&ctx, || true)?;
-    update(ctx, &image, &Action::Update)
-}
-
-fn execute(ctx: Arc<Context>, image: &str, opts: &Options, args: &[String]) -> Result<i32> {
-    let mut guest = start(ctx.clone(), image, &opts.action, opts.project.as_ref())?;
-    metadata(&guest, "current")?.ok_or(MISSING)?;
-    let mut cmd = ctx.podman()?;
-    cmd.arg("exec");
-    if io::stdin().is_terminal() {
-        if io::stdout().is_terminal() && !args.iter().any(|s| matches!(s.as_str(), "-p" | "--print")) {
-            cmd.arg("-it");
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-    } else {
-        cmd.arg("-i");
-    }
-    if opts.project.is_some() {
-        cmd.arg("--workdir=/project");
-    }
-    if opts.store.is_some() && interactive() {
-        // Keep the native launcher title even after the first prompt.
-        cmd.arg("--env=CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1");
-    }
-    cmd.arg(&guest.cid).args(GUEST).arg("run").args(args);
-    ctx.check()?;
-    let mut child = cmd.spawn().map_err(|_| FAILED)?;
-    wait(&mut guest, &mut child)
 }
 
 pub fn main(args: &[String]) -> Result<i32> {
     let opts = options(args)?;
     let profile = Profile::load(&opts.name)?;
     if opts.store.as_ref().is_some_and(|id| id != &profile.store_id) {
-        return Err("SSH-профиль изменился. Откройте его в minibrowser заново.".into());
+        return Err("SSH-профиль заменён. Создайте команду заново для нужного профиля.".into());
     }
-    let ctx = Arc::new(Context::new(profile, true, apps::terminal_reporter())?);
-    let image = prepare(&ctx, || {
-        matches!(opts.action, Action::Update | Action::Install(_))
-            || (!matches!(opts.action, Action::Check)
-                && confirm(&format!(
-                    "Скачать окружение Claude Code через SSH «{}»?",
-                    opts.name
-                )))
-    })?;
+    let ctx = Arc::new(Context::native(profile, apps::terminal_reporter())?);
     match &opts.action {
-        Action::Test => start(ctx, &image, &Action::Test, None)?.network_test()?,
-        Action::Run(args) => {
-            if interactive() {
-                update(ctx.clone(), &image, &opts.action)?;
-            }
-            return execute(ctx, &image, &opts, args);
+        Action::Test => {
+            let dir = tempfile::tempdir().map_err(|_| "Не удалось создать тестовый каталог.")?;
+            Proxy::start(ctx.clone())?.test(&ctx, dir.path())?;
         }
-        mode => update(ctx, &image, mode)?,
+        Action::Run(argv) => {
+            let existing = install::current(&ctx.profile)?;
+            let (_, file) = if let Some(pair) = existing {
+                pair
+            } else {
+                if !confirm(
+                    "Установить нативный Claude Code через SSH? При необходимости будут установлены Homebrew и GnuPG.",
+                ) {
+                    return Err(MISSING.into());
+                }
+                install(&ctx)?;
+                install::current(&ctx.profile)?.ok_or(MISSING)?
+            };
+            return execute(ctx, &file, opts.project.as_deref(), argv, &opts.local_ports);
+        }
+        mode => {
+            let release = if let Action::Install(v) = mode {
+                Some(v.as_str())
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                install::change(&ctx, release, matches!(mode, Action::Check))?
+            );
+        }
     }
     Ok(0)
 }
@@ -496,7 +248,7 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn script(exe: &str, p: &Profile, project: Option<&str>, home: Option<&str>) -> String {
+fn prefix(exe: &str, p: &Profile, home: Option<&str>) -> String {
     let mut command = "/usr/bin/env -u MINIBROWSER_HOME".to_owned();
     if let Some(home) = home {
         command += &format!(" {}", quote(&format!("MINIBROWSER_HOME={home}")));
@@ -507,6 +259,11 @@ fn script(exe: &str, p: &Profile, project: Option<&str>, home: Option<&str>) -> 
         quote(&p.name),
         quote(&p.store_id)
     );
+    command
+}
+
+fn script(exe: &str, p: &Profile, project: Option<&str>, home: Option<&str>) -> String {
+    let mut command = prefix(exe, p, home);
     if let Some(folder) = project {
         command += &format!(" --project {}", quote(folder));
     }
@@ -543,7 +300,15 @@ pub fn terminal(p: &Profile, project: Option<&Path>) -> Result<()> {
         return Err("Профиль SSH изменён.".into());
     }
     let executable = std::env::current_exe().map_err(|_| ERROR)?;
-    let folder = project.map(project_path).transpose()?;
+    let work;
+    let path = if let Some(project) = project {
+        project
+    } else {
+        work = profile_dir(p)?.join("work");
+        apps::private(&work)?;
+        &work
+    };
+    let folder = Some(project_path(path)?);
     let home = std::env::var_os("MINIBROWSER_HOME")
         .map(|_| {
             profile::base_dir()
@@ -578,6 +343,7 @@ pub fn terminal(p: &Profile, project: Option<&Path>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     fn parse(args: &[&str]) -> Result<Options> {
         options(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
@@ -604,18 +370,28 @@ mod tests {
     }
 
     #[test]
-    fn numeric_progress_only() {
-        assert_eq!(progress("MB-CLI 103 200"), Some((103, Some(200))));
-        assert_eq!(progress("MB-CLI 103 0"), Some((103, None)));
-        for bad in [
-            "untrusted text",
-            "MB-CLI -1 0",
-            "MB-CLI 10 3",
-            "MB-CLI 1 2 3",
-            "MB-CLI 2 9999999999",
-        ] {
-            assert_eq!(progress(bad), None);
+    fn local_access_is_explicit_and_limited_to_individual_tcp_ports() {
+        assert!(parse(&["Demo"]).unwrap().local_ports.is_empty());
+        let opts = parse(&[
+            "Demo",
+            "--local-port",
+            "3000",
+            "--local-port",
+            "5432",
+            "--",
+            "--local-port",
+            "6000",
+        ])
+        .unwrap();
+        assert_eq!(opts.local_ports, [3000, 5432]);
+        assert_eq!(
+            opts.action,
+            Action::Run(vec!["--local-port".into(), "6000".into()])
+        );
+        for port in ["0", "65536", "-1", "*", "80,443", "a"] {
+            assert!(parse(&["Demo", "--local-port", port]).is_err());
         }
+        assert!(parse(&["Demo", "--local-port", "3000", "--update"]).is_err());
     }
 
     #[test]
@@ -642,9 +418,6 @@ mod tests {
     #[test]
     fn terminal_arguments_stay_single_quoted() {
         assert_eq!(quote("/folder/a'b; $(ignored)"), r"'/folder/a'\''b; $(ignored)'");
-        assert_eq!(
-            recipe_id(),
-            "b501337272834806b2503ace623b66b00e4cbf5974e5a5519606ab1c495196c2"
-        );
+        assert!(parse(&["Demo", "--project-ro", "."]).is_err());
     }
 }

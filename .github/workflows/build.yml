@@ -79,6 +79,7 @@ jobs:
         run: |
           bin="$RUNNER_TEMP/unpacked/minibrowser.app/Contents/MacOS/minibrowser"
           python3 -B scripts/test_desktop_profiles.py "$bin"
+          python3 -B scripts/test_commands.py "$bin"
           python3 -B scripts/test_profiles.py "$bin"
           python3 -B scripts/test_network.py "$bin"
           python3 -B scripts/test_popups.py "$bin"

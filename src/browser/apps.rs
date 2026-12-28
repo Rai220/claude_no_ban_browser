@@ -82,8 +82,18 @@ impl App {
             "downloaded": s.downloaded, "total": s.total,
             "log": s.log.join("\n"),
             "desktop": s.desktop, "cli": s.cli,
+            "commandName": mac_cli::wrappers::suggestion(&self.profile),
         });
         self.ui(format!("ui.apps({})", js(info)));
+    }
+
+    pub(super) fn create_command(&mut self, name: &str, path_for_zsh: bool) {
+        if self.apps.busy.is_empty() && self.net == NetState::Ok && self.profile.proxy.is_ssh() {
+            let result = mac_cli::wrappers::create(&self.profile, name, path_for_zsh);
+            self.apps.error = result.is_err();
+            self.apps.message = result.unwrap_or_else(|e| e);
+        }
+        self.apps_status();
     }
 
     pub(super) fn app_action(&mut self, cmd: &str, target: &str) {
@@ -240,18 +250,18 @@ fn run(
         mac_cli::terminal(&profile, project)?;
         out.message = "Открываю Claude Code — Терминал…".into();
     } else {
-        let ctx = Arc::new(Context::new(profile, task != "status", report)?);
         match task {
             "status" => {
-                out.desktop = Some(mac_desktop::installed(&ctx, &apps::resources()?)?);
-                out.cli = Some(mac_cli::installed(&ctx)?);
+                out.cli = Some(mac_cli::installed(&profile));
+                out.desktop = Some(mac_desktop::installed(&apps::resources()?)?);
             }
             "install-cli" => {
-                mac_cli::install(ctx)?;
+                let ctx = Context::native(profile, report)?;
+                out.message = mac_cli::install(&ctx)?;
                 out.cli = Some(true);
-                out.message = "Claude Code — Терминал готов к запуску.".into();
             }
             "install-desktop" => {
+                let ctx = Context::desktop(profile, report, true)?;
                 apps::install_desktop(&ctx)?;
                 out.desktop = Some(true);
                 out.message = "Claude Desktop установлен в папку приложений пользователя.".into();

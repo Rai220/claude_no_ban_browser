@@ -3,7 +3,7 @@
 use crate::{
     apps::{self, Context, Result},
     desktop_tunnel,
-    guest::{Client, ExecPipe, Guest, Mount},
+    guest::{ExecPipe, Guest, Mount},
     mac_audio::Audio,
     mac_companion::Companion,
     mac_desktop,
@@ -433,7 +433,7 @@ fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result
     } else {
         format!("claude-us-desktop-{}", ctx.uid()?)
     };
-    let mut guest = Guest::start(ctx.clone(), image.trim(), &name, Client::Desktop, &mounts, &extra)?;
+    let mut guest = Guest::start(ctx.clone(), image.trim(), &name, &mounts, &extra)?;
     if test {
         guest.network_test()?;
     }
@@ -629,9 +629,15 @@ fn backend(args: &[String], test: bool, ctrl: &Control) -> Result<()> {
     let _lock = apps::lock(&apps::desktop_dir()?.join(format!("claude-us-{prefix}-{uid}.lock")))?;
     say(&format!("PROFILE {}", profile.name));
     ctrl.check()?;
-    let ctx = Arc::new(Context::cancellable(
+    let setup = !test && crate::mac_setup::needs_desktop()?;
+    if setup {
+        say("SETUP");
+        if ctrl.reply()? != "prepare" {
+            return Ok(());
+        }
+    }
+    let ctx = Arc::new(Context::desktop_session(
         profile,
-        true,
         Arc::new(|message, bytes, total| {
             let suffix = match (bytes, total) {
                 (Some(n), Some(t)) if t != 0 => format!(
@@ -646,6 +652,7 @@ fn backend(args: &[String], test: bool, ctrl: &Control) -> Result<()> {
             say(&format!("STATUS {message}{suffix}"));
         }),
         ctrl.quit.clone(),
+        setup,
     )?);
     let resources = apps::resources()?;
     let mut selected = mac_desktop::resolve(&ctx, &resources)?;

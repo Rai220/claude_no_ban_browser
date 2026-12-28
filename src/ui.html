@@ -98,6 +98,13 @@
   #appsMessage { max-height:7em; overflow-y:auto; }
   #appsConfirm { padding:9px 10px; background:var(--field); border:1px solid var(--line); border-radius:9px; }
   #appsConfirm span { margin-right:6px; }
+  #commandForm { width:100%; display:grid; gap:6px; }
+  #commandForm label { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
+  #commandForm .pathOption { flex-wrap:nowrap; align-items:baseline; }
+  #commandForm .pathOption input { flex:none; }
+  #commandName { font:13px ui-monospace,monospace; min-width:10em; flex:1; max-width:21em; }
+  #commandCreate { color:var(--acc); }
+  #commandForm small { line-height:1.45; }
   .appsGrid { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr)); }
   .appCard { padding:12px 14px; display:flex; flex-direction:column; align-items:start; gap:7px; border-radius:10px; background:var(--field); border:1px solid var(--line); }
   .appTitle { width:100%; }
@@ -106,6 +113,8 @@
   .appTitle span { font-size:12px; color:var(--mut); }
   .appTitle .installed { color:var(--ok); }
   .appActions { margin-top:auto; }
+  .appActions:has(#commandCreate) { display:grid; grid-template-columns:auto auto; }
+  @media (max-width:520px) { .appsHead h3 {width:100%} }
   .appActions button:not(.pri) { border-color:var(--line); }
   .appsFoot { font-size:12px; margin-top:10px; line-height:1.5; }
   #home { flex:1; overflow:auto; background:var(--field); }
@@ -184,6 +193,12 @@
       </div>
       <div class="appsStatus hidden" id="appsConfirm" role="group" aria-labelledby="appsQuestion">
         <span id="appsQuestion"></span>
+        <div id="commandForm" class="hidden">
+          <label for="commandName"><code>~/.local/bin/</code><input id="commandName" aria-label="Имя команды" maxlength="64" autocomplete="off" spellcheck="false" placeholder="claude_work"></label>
+          <label class="pathOption"><input type="checkbox" id="zshPath"> Добавить ~/.local/bin в PATH для новых окон zsh (дополнить ~/.zshrc)</label>
+          <small id="commandHint" class="mut">Имя начинается с claude_ или claude-. Существующие файлы останутся без изменений.</small>
+          <small class="mut">Команда запускает нативный Claude Code в текущей папке. Ему доступны файлы вашего пользователя Mac. Вход отдельный для каждого профиля.</small>
+        </div>
         <button id="appsCancel">Отмена</button>
         <button class="pri" id="appsAccept">Установить через SSH</button>
       </div>
@@ -195,11 +210,12 @@
             </svg>
             <strong>Claude Code — Терминал</strong><span id="cliStatus"></span>
           </div>
-          <div class="mut" id="cliDescription">Работайте в терминале с папкой проекта или без неё.</div>
+          <div class="mut" id="cliDescription">Нативный клиент macOS. Работает в выбранной папке с правами пользователя Mac.</div>
           <div class="appActions">
             <button class="pri hidden" id="cliOpen">Открыть терминал</button>
             <button class="hidden" id="projectOpen">С папкой…</button>
             <button disabled id="cliInstall">Установить…</button>
+            <button id="commandCreate" disabled>Создать команду…</button>
           </div>
         </section>
         <section class="appCard">
@@ -228,8 +244,8 @@
         </details>
       </div>
       <div class="mut appsFoot">
-        Нужны macOS 14+, Podman в режиме rootless и GnuPG для Desktop.
-        <br>Оба клиента работают в контейнерах Linux. Вход в каждый клиент выполняется отдельно.
+        macOS 14+. Браузер установит недостающие компоненты через Homebrew. Podman нужен только для Desktop.
+        <br>Для каждого клиента и SSH-профиля нужен отдельный вход.
       </div>
     </div>
   </section>
@@ -366,12 +382,12 @@ function readIdentity(prefix) {
 
 // Приложения доступны только в локальной панели. Профиль и параметры запуска выбирает Rust.
 const appNames = { cli: "Claude Code", desktop: "Claude Desktop" };
-const cliDescription = $("cliDescription").textContent;
+
 let appState = {};
-let confirming = ""; // Установка cli/desktop или выбор папки project.
+let confirming = ""; // Установка, выбор папки или создание команды.
 
 function appClient(target) {
-  return target === "project" ? "cli" : target;
+  return target === "project" || target === "command" ? "cli" : target;
 }
 
 function appsVisible() {
@@ -381,7 +397,7 @@ function appsVisible() {
 function canUseApp(app) {
   const s = appState;
   return appsVisible() && !blocked && s.ssh && s.ready && !s.busy &&
-    (app === "desktop" || (app === "cli" && ["US", "AE"].includes(s.country)));
+    (app === "desktop" || app === "cli");
 }
 
 let operationStart = 0;
@@ -417,6 +433,11 @@ function downloadMeter(s) {
     : valid && current ? "Получено " + size(current) + " МиБ" : "";
 }
 
+function validCommand() {
+  const name = $("commandName").value || "";
+  return /^claude[_-][a-zA-Z0-9_-]{1,57}$/.test(name);
+}
+
 function renderApps() {
   const s = appState;
   $("appsProfile").textContent = s.profile ? "Профиль «" + s.profile + "»" + (s.country ? " · " + s.country : "") : "";
@@ -428,16 +449,23 @@ function renderApps() {
     s.busy ? "Выполняется операция…" : !s.ssh ? "Для приложений откройте профиль с SSH-сервером." :
     !s.ready ? "Проверьте подключение к SSH-серверу." : "Загрузки проходят через SSH текущего профиля.");
   $("appsConfirm").classList.toggle("hidden", !confirming);
-  if (confirming === "project") {
-    $("appsQuestion").textContent = "Claude Code сможет читать и изменять файлы выбранной папки. В контейнере она будет доступна как /project.";
+  $("commandForm").classList.toggle("hidden", confirming !== "command");
+  $("appsAccept").disabled = confirming === "command" && !validCommand();
+  if (confirming === "command") {
+    $("appsQuestion").textContent = "Команда для SSH-профиля «" + s.profile + "»";
+    $("appsAccept").textContent = "Создать";
+  } else if (confirming === "project") {
+    $("appsQuestion").textContent = "Claude Code запустится в выбранной папке и сможет читать и изменять файлы с правами пользователя Mac.";
     $("appsAccept").textContent = "Выбрать папку…";
   } else if (confirming) {
     $("appsQuestion").textContent = "Скачать " + (s[confirming] ? "обновление " : "") + appNames[confirming] +
-      " и зависимости через SSH профиля «" + s.profile + "»?";
+      " через SSH профиля «" + s.profile + "»? " +
+      (confirming === "desktop" ? "При необходимости установим Podman и GnuPG и создадим машину Podman без прав root." :
+       "Установим нативную версию для macOS и при необходимости GnuPG.") +
+      " Если нет Homebrew, его установщик откроется в Терминале.";
     $("appsAccept").textContent = s[confirming] ? "Обновить через SSH" : "Установить через SSH";
   }
-  const regionMissing = s.ssh && !["US", "AE"].includes(s.country);
-  $("cliDescription").textContent = regionMissing ? "Для Claude Code выберите профиль США (US) или ОАЭ (AE)." : cliDescription;
+  $("commandCreate").disabled = !canUseApp("cli") || !!confirming;
   $("projectOpen").classList.toggle("hidden", !s.cli);
   $("projectOpen").disabled = !canUseApp("cli") || !s.cli || !!confirming;
   for (const app of Object.keys(appNames)) {
@@ -736,16 +764,32 @@ $("appsClose").onclick = () => { togglePanel(null); $("btnApps").focus(); };
 function confirmAction(target) {
   if (confirming || !canUseApp(appClient(target)) || (target === "project" && !appState.cli)) return;
   confirming = target;
+  if (target === "command") {
+    $("commandName").value = appState.commandName || "claude_work";
+    $("zshPath").checked = false;
+  }
   renderApps();
   $("appsConfirm").scrollIntoView({block:"nearest"});
-  $("appsCancel").focus();
+  $(target === "command" ? "commandName" : "appsCancel").focus();
 }
 for (const app of Object.keys(appNames)) {
   $(app + "Open").onclick = () => runApp(app, false);
   $(app + "Install").onclick = () => confirmAction(app);
 }
 $("projectOpen").onclick = () => confirmAction("project");
+$("commandCreate").onclick = () => confirmAction("command");
+$("commandName").oninput = () => { $("appsAccept").disabled = !validCommand(); };
+$("commandName").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && confirming === "command" && validCommand()) $("appsAccept").click();
+});
 $("appsAccept").onclick = () => {
+  if (confirming === "command") {
+    if (!canUseApp("cli") || !validCommand()) return;
+    const name = $("commandName").value;
+    ui.apps({ ...appState, busy: "cli", message: "Создаём команду…", error: false });
+    send({ cmd: "appCommand", name, zshPath: !!$("zshPath").checked });
+    return;
+  }
   if (confirming !== "project") return runApp(confirming, true);
   if (!canUseApp("cli") || !appState.cli) return;
   ui.apps({ ...appState, busy: "cli", message: "Выберите папку проекта…", error: false });
@@ -753,7 +797,7 @@ $("appsAccept").onclick = () => {
 };
 $("appsCancel").onclick = () => {
   if (!confirming) return;
-  const button = confirming === "project" ? "projectOpen" : confirming + "Install";
+  const button = confirming === "command" ? "commandCreate" : confirming === "project" ? "projectOpen" : confirming + "Install";
   confirming = "";
   renderApps();
   $(button).focus();

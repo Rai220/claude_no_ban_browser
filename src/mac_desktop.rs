@@ -183,7 +183,7 @@ fn packages(text: &str, arch: &str, minimum: Version, expires: OffsetDateTime) -
     Ok(release)
 }
 
-fn gnu_tool(name: &str) -> Option<PathBuf> {
+pub(crate) fn gnu_tool(name: &str) -> Option<PathBuf> {
     [
         "/opt/homebrew/bin",
         "/usr/local/bin",
@@ -220,8 +220,8 @@ fn trusted_signature(status: &[u8]) -> bool {
     valid
 }
 
-fn verify_signature(dir: &Path) -> Result<()> {
-    let gpg = gnu_tool("gpg").ok_or("Для проверки подписи Claude Desktop установите GnuPG (gpg).")?;
+pub(crate) fn verify_signature(dir: &Path, signature: &str, document: &str) -> Result<()> {
+    let gpg = gnu_tool("gpg").ok_or("Для проверки подписи Anthropic установите GnuPG (gpg).")?;
     let isolated = || {
         let mut cmd = Command::new(&gpg);
         cmd.args(["--no-options", "--batch", "--no-tty", "--homedir"])
@@ -264,8 +264,8 @@ fn verify_signature(dir: &Path) -> Result<()> {
         cmd
     };
     let result = verify
-        .arg(dir.join("Release.gpg"))
-        .arg(dir.join("Release"))
+        .arg(dir.join(signature))
+        .arg(dir.join(document))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -318,13 +318,13 @@ fn fetch_latest(ctx: &Context, minimum: Version) -> Result<Release> {
             return Err(BAD_INDEX.into());
         }
     }
-    verify_signature(folder)?;
+    verify_signature(folder, "Release.gpg", "Release")?;
     let release = fs::read_to_string(folder.join("Release")).map_err(io_error)?;
-    let (info, expires) = index(&release, ctx.arch(), OffsetDateTime::now_utc())?;
+    let (info, expires) = index(&release, ctx.arch()?, OffsetDateTime::now_utc())?;
     let list = folder.join("Packages");
     download(ctx, &stable, &info, &list, "Индекс Claude Desktop")?;
     let text = fs::read_to_string(list).map_err(io_error)?.replace("\r\n", "\n");
-    let current = packages(&text, ctx.arch(), minimum, expires)?;
+    let current = packages(&text, ctx.arch()?, minimum, expires)?;
     current.check_expiry()?;
     Ok(current)
 }
@@ -595,7 +595,7 @@ fn lock_releases(folder: &Path) -> Result<File> {
     Ok(lock)
 }
 
-fn available(ctx: &Context, root: &Path) -> Result<bool> {
+fn configured(root: &Path) -> Result<Option<String>> {
     let path = root.join("image-id");
     if !path.is_file()
         || path.is_symlink()
@@ -605,19 +605,26 @@ fn available(ctx: &Context, root: &Path) -> Result<bool> {
             .iter()
             .any(|p| root.join(p).is_symlink())
     {
-        return Ok(false);
+        return Ok(None);
     }
     let bytes = fs::read(path).map_err(io_error)?;
     let Ok(image) = std::str::from_utf8(&bytes) else {
-        return Ok(false);
+        return Ok(None);
     };
     let image = image.trim();
     if !hex(image, 64) {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some(image.to_owned()))
+}
+
+fn available(ctx: &Context, root: &Path) -> Result<bool> {
+    let Some(image) = configured(root)? else {
+        return Ok(false);
+    };
     let status = ctx
         .podman()?
-        .args(["image", "exists", image])
+        .args(["image", "exists", &image])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -674,8 +681,15 @@ pub fn resolve(ctx: &Context, resources: &Path) -> Result<Option<(PathBuf, Strin
     Ok(select(&releases_dir()?, resources, |root| available(ctx, root))?.current)
 }
 
-pub fn installed(ctx: &Context, resources: &Path) -> Result<bool> {
-    Ok(resolve(ctx, resources)?.is_some())
+/// Merely opening the apps panel should not start the Desktop VM.
+pub fn installed(resources: &Path) -> Result<bool> {
+    Ok(select(
+        &releases_dir()?,
+        resources,
+        |root| Ok(configured(root)?.is_some()),
+    )?
+    .current
+    .is_some())
 }
 
 fn activate(

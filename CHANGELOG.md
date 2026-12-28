@@ -1,5 +1,18 @@
 # История изменений
 
+## v1.1.0
+
+**[Скачать для macOS 14+ · Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.1.0/minibrowser-1.1.0-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.1.0/minibrowser-1.1.0-macos-universal.zip.sha256)
+
+- Claude Code запускается нативно на Mac. Внешние соединения идут через прокси SSH-профиля. Для CLI больше не нужен Podman.
+- Песочница закрывает стандартные файлы настроек Claude. Команда `--network-test` теперь проверяет и системное разрешение имён. Для доступа к локальному серверу можно указать отдельный TCP-порт, например `--local-port 3000`.
+- В **Приложениях → Claude Code → Создать команду…** можно добавить команду в `~/.local/bin` для каждого профиля. Уже занятые имена защищены от перезаписи.
+- Кнопка **Установить…** проверяет зависимости и при необходимости запускает Homebrew. Для Claude Desktop браузер создаёт отсутствующую машину Podman без прав root. На чистом Mac могут понадобиться системные подтверждения.
+
+**Обновление.** Войдите в нативный Claude Code отдельно. Данные старого контейнера не переносятся автоматически. Файлы Mac доступны с правами пользователя. Для Claude Desktop сохраняются контейнер и прежние профили.
+
+[Как создать команду и проверить сеть](https://github.com/Rai220/claude_no_ban_browser/blob/v1.1.0/cli/README.md)
+
 ## v1.0.7
 
 **[Скачать для macOS 14+ · Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.7/minibrowser-1.0.7-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.7/minibrowser-1.0.7-macos-universal.zip.sha256)
