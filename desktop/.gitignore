@@ -3,7 +3,6 @@
 !*/
 !.gitignore
 !*.md
-!*.swift
 !*.sh
 !*.py
 !*.js
@@ -39,4 +38,3 @@ releases/
 *.log
 __pycache__/
 .DS_Store
-!launch.cmd

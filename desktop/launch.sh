@@ -1,2 +1,4 @@
 #!/bin/sh
-exec python3 -IB "$(dirname "$0")/portable.py" "$@"
+set -eu
+bin="${MINIBROWSER_BIN:-/Applications/minibrowser.app/Contents/MacOS/minibrowser}"
+exec "$bin" --desktop-window "$@"

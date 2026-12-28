@@ -11,16 +11,10 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 pub(super) struct Pages {
     pub window: Window,
-    pub layout: crate::desktop::Layout,
-    #[cfg(not(target_os = "macos"))]
-    context: std::cell::RefCell<wry::WebContext>,
-    #[cfg(target_os = "linux")]
-    languages: Vec<String>,
     pub(super) events: EventLoopProxy<UserEvent>,
     allowed: Cell<bool>,
     user_agent: Option<String>,
     identity_script: String,
-    #[cfg(target_os = "macos")]
     store:
         std::cell::OnceCell<Result<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>, String>>,
     pending: std::cell::RefCell<std::collections::HashMap<usize, Tab>>,
@@ -29,46 +23,22 @@ pub(super) struct Pages {
 impl Pages {
     pub fn new(
         window: Window,
-        layout: crate::desktop::Layout,
         events: EventLoopProxy<UserEvent>,
         profile: &Profile,
     ) -> Result<Rc<Self>, String> {
-        #[cfg(not(target_os = "macos"))]
-        let context = {
-            let dir = std::path::absolute(profile.web_dir()).map_err(|e| e.to_string())?;
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            if dir.to_str().is_none() {
-                return Err("путь к хранилищу профиля должен быть в UTF-8".into());
-            }
-            std::cell::RefCell::new(wry::WebContext::new(Some(dir)))
-        };
-        #[cfg(target_os = "macos")]
         let desktop = profile.proxy.is_ssh()
             && super::pair::directory().is_some_and(|p| super::pair::enabled(&p));
-        #[cfg(not(target_os = "macos"))]
-        let desktop = false;
         Ok(Rc::new(Self {
             window,
-            layout,
-            #[cfg(not(target_os = "macos"))]
-            context,
-            #[cfg(target_os = "linux")]
-            languages: profile
-                .identity
-                .as_ref()
-                .map(|i| i.languages.clone())
-                .unwrap_or_default(),
             events,
             allowed: Cell::new(false),
             user_agent: profile.user_agent.clone(),
             identity_script: identity::page_script(profile.identity.as_ref(), desktop),
-            #[cfg(target_os = "macos")]
             store: Default::default(),
             pending: Default::default(),
         }))
     }
 
-    #[cfg(target_os = "macos")]
     fn desktop_return(&self, id: usize, url: String) {
         if self.allowed.get() {
             let event = PageEvent::DesktopReturn(url);
@@ -112,7 +82,6 @@ impl Pages {
                 let _ = title.send_event(UserEvent::Page(id, PageEvent::Title(t)));
             })
             .with_navigation_handler(move |url| {
-                #[cfg(target_os = "macos")]
                 if super::pair::callback(&url) {
                     if let Some(pages) = navigation.upgrade() {
                         pages.desktop_return(id, url);
@@ -135,7 +104,6 @@ impl Pages {
                 let Some(pages) = host.upgrade().filter(|p| p.allowed.get()) else {
                     return NewWindowResponse::Deny;
                 };
-                #[cfg(target_os = "macos")]
                 if super::pair::callback(&url) {
                     pages.desktop_return(id, url);
                     return NewWindowResponse::Deny;
@@ -160,20 +128,8 @@ impl Pages {
         profile: &Profile,
         proxy: wry::ProxyConfig,
     ) -> wry::Result<WebView> {
-        #[cfg(target_os = "macos")]
         let builder = WebViewBuilder::new();
-        #[cfg(not(target_os = "macos"))]
-        let mut context = self
-            .context
-            .try_borrow_mut()
-            .map_err(|_| std::io::Error::other("хранилище занято"))?;
-        #[cfg(not(target_os = "macos"))]
-        let builder = {
-            let _ = profile;
-            WebViewBuilder::new_with_web_context(&mut context)
-        };
         let builder = self.configure(tab.id, builder).with_bounds(bounds);
-        #[cfg(target_os = "macos")]
         let builder = {
             use wry::WebViewBuilderExtMacos;
             let store = self
@@ -187,15 +143,7 @@ impl Pages {
             unsafe { config.setWebsiteDataStore(store) };
             builder.with_webview_configuration(config)
         };
-        let view = self
-            .layout
-            .page(builder.with_proxy_config(proxy), &self.window)?;
-        #[cfg(not(target_os = "macos"))]
-        {
-            drop(context);
-            self.prepare(&view)?;
-        }
-        #[cfg(target_os = "macos")]
+        let view = builder.with_proxy_config(proxy).build_as_child(&self.window)?;
         {
             use wry::WebViewExtMacOS;
             // Проверяем реальную конфигурацию до первого запроса к сайту.
@@ -211,12 +159,10 @@ impl Pages {
         Ok(view)
     }
 
-    #[cfg(target_os = "macos")]
     fn owns_store(&self, store: &objc2_web_kit::WKWebsiteDataStore) -> bool {
         matches!(self.store.get(), Some(Ok(own)) if std::ptr::eq(&**own, store))
     }
 
-    #[cfg(target_os = "macos")]
     fn popup(
         self: &Rc<Self>,
         opener: usize,
@@ -266,140 +212,6 @@ impl Pages {
         tab.close_delegate = crate::macos::PopupDelegate::install(&webview, move || {
             let _ = events.send_event(UserEvent::Page(id, PageEvent::Close));
         });
-        self.publish(tab, view, NewWindowResponse::Create { webview })
-    }
-
-    // До первой навигации сверяем фактический каталог движка. В частности,
-    // WebView2 может получить системное переопределение UserDataFolder.
-    #[cfg(not(target_os = "macos"))]
-    fn verify_directory(&self, actual: &std::path::Path) -> wry::Result<()> {
-        let context = self
-            .context
-            .try_borrow()
-            .map_err(|_| std::io::Error::other("контекст занят"))?;
-        let expected = context
-            .data_directory()
-            .ok_or_else(|| std::io::Error::other("нет папки профиля"))?;
-        if actual.canonicalize()? != expected.canonicalize()? {
-            return Err(std::io::Error::other("движок открыл чужую папку профиля").into());
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn prepare(&self, view: &WebView) -> wry::Result<()> {
-        use webkit2gtk::{SettingsExt, WebContextExt, WebViewExt, WebsiteDataManagerExt};
-        use wry::WebViewExtUnix;
-        let webview = view.webview();
-        let context = webview
-            .context()
-            .ok_or_else(|| std::io::Error::other("нет контекста WebKit"))?;
-        let directory = context
-            .website_data_manager()
-            .and_then(|manager| manager.base_data_directory())
-            .ok_or_else(|| std::io::Error::other("нет каталога данных WebKitGTK"))?;
-        self.verify_directory(std::path::Path::new(directory.as_str()))?;
-        if !self.languages.is_empty() {
-            let languages: Vec<_> = self.languages.iter().map(String::as_str).collect();
-            context.set_preferred_languages(&languages);
-        }
-        let settings = webview
-            .settings()
-            .ok_or_else(|| std::io::Error::other("нет настроек WebKit"))?;
-        settings.set_enable_webrtc(false);
-        settings.set_javascript_can_open_windows_automatically(true);
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn prepare(&self, view: &WebView) -> wry::Result<()> {
-        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment7;
-        use windows_core::{Interface, PWSTR};
-        use wry::WebViewExtWindows;
-        let env = view
-            .environment()
-            .cast::<ICoreWebView2Environment7>()
-            .map_err(std::io::Error::other)?;
-        let mut folder = PWSTR::null();
-        // SAFETY: WebView2 возвращает строку, освобождаемую через CoTaskMemFree.
-        unsafe { env.UserDataFolder(&mut folder) }.map_err(std::io::Error::other)?;
-        self.verify_directory(std::path::Path::new(&webview2_com::take_pwstr(folder)))?;
-        let events = self.events.clone();
-        crate::win::shortcuts(view, move |cmd| {
-            let _ = events.send_event(UserEvent::Menu(cmd.into()));
-        })
-        .map_err(|e| std::io::Error::other(e).into())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn popup(
-        self: &Rc<Self>,
-        opener: usize,
-        url: String,
-        features: wry::NewWindowFeatures,
-    ) -> NewWindowResponse {
-        let Some(url) = popup_url(url) else {
-            return NewWindowResponse::Deny;
-        };
-        let mut tab = Tab::new(url);
-        let id = tab.id;
-        tab.opener = Some(opener);
-        // WebKitGTK берёт прокси и данные из related_view. WebView2 требует
-        // тот же Environment. Повторная навигация потеряла бы POST и opener.
-        let builder = self
-            .configure(id, WebViewBuilder::new())
-            .with_visible(false);
-        #[cfg(target_os = "linux")]
-        let builder = {
-            use wry::WebViewBuilderExtUnix;
-            builder.with_related_view(features.opener.webview.clone())
-        };
-        #[cfg(windows)]
-        let builder = {
-            use wry::WebViewBuilderExtWindows;
-            builder.with_environment(features.opener.environment)
-        };
-        let view = match self.layout.page(builder, &self.window) {
-            Ok(view) => view,
-            Err(e) => {
-                eprintln!("Не удалось открыть дочернее окно: {e}");
-                return NewWindowResponse::Deny;
-            }
-        };
-        if self.prepare(&view).is_err() {
-            return NewWindowResponse::Deny;
-        }
-        let events = self.events.clone();
-        let close = move || {
-            let _ = events.send_event(UserEvent::Page(id, PageEvent::Close));
-        };
-        #[cfg(target_os = "linux")]
-        let webview = {
-            use gtk::prelude::WidgetExt;
-            use webkit2gtk::WebViewExt;
-            use wry::WebViewExtUnix;
-            let webview = view.webview();
-            if webview.context() != features.opener.webview.context() {
-                return NewWindowResponse::Deny;
-            }
-            webview.connect_destroy(move |_| close());
-            webview
-        };
-        #[cfg(windows)]
-        let webview = {
-            use webview2_com::WindowCloseRequestedEventHandler;
-            use wry::WebViewExtWindows;
-            let webview = view.webview();
-            let handler = WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                close();
-                Ok(())
-            }));
-            let mut token = 0;
-            if unsafe { webview.add_WindowCloseRequested(&handler, &mut token) }.is_err() {
-                return NewWindowResponse::Deny;
-            }
-            webview
-        };
         self.publish(tab, view, NewWindowResponse::Create { webview })
     }
 

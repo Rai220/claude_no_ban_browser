@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Два окна на одном локальном сайте. Прокси не подключается к внешней сети."""
-import contextlib
 import os
-import shutil
 import queue
 import subprocess
 import sys
@@ -77,7 +75,7 @@ class Proxy(BaseHTTPRequestHandler):
         self.send_error(400)
 
     def do_GET(self):
-        # WebKitGTK и WebView2 отправляют HTTP-прокси абсолютный URL.
+        # Клиент отправляет HTTP-прокси абсолютный URL.
         target = urlsplit(self.path)
         if target.netloc:
             if target.scheme != 'http' or target.netloc != self.headers.get('Host'):
@@ -127,52 +125,15 @@ class Proxy(BaseHTTPRequestHandler):
             self.server.results.put('ok')
 
 
-@contextlib.contextmanager
-def temporary_home():
-    # Процесс WebView2 может завершить запись немного позже самого окна.
-    path = tempfile.mkdtemp()
-    try:
-        yield path
-    finally:
-        until = time.monotonic() + 15
-        while os.path.exists(path):
-            try:
-                shutil.rmtree(path)
-            except PermissionError:
-                if os.name != 'nt' or time.monotonic() >= until:
-                    raise
-                time.sleep(.25)
-
-
 def close_app(app):
     if app.poll() is not None:
         return
-    if os.name == 'nt':
-        # Дать WebView2 закрыть профиль и записать cookies перед повторным запуском.
-        import ctypes
-        from ctypes import wintypes
-        user = ctypes.windll.user32
-        callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        @callback
-        def close(hwnd, unused):
-            hwnd = wintypes.HWND(hwnd)
-            pid = wintypes.DWORD()
-            user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value == app.pid and user.IsWindowVisible(hwnd):
-                user.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-            return True
-        user.EnumWindows(close, 0)
-        try:
-            app.wait(timeout=6)
-            return
-        except subprocess.TimeoutExpired:
-            pass
     app.terminate()
     app.wait(timeout=5)
 
 
 def test(binary):
-    with temporary_home() as home, ThreadingHTTPServer(('127.0.0.1', 0), Proxy) as server:
+    with tempfile.TemporaryDirectory() as home, ThreadingHTTPServer(('127.0.0.1', 0), Proxy) as server:
         server.domain = 'mb-' + uuid.uuid4().hex + '.local'
         server.results = queue.Queue()
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -202,8 +163,6 @@ def test(binary):
                 finally:
                     for app in processes:
                         close_app(app)
-                    if os.name == 'nt':
-                        time.sleep(2)
             print('PASS: two concurrent profiles, login popup, session/persistent HttpOnly cookies, '
                   'localStorage, IndexedDB, relaunch in reverse order')
         finally:

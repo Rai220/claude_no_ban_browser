@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Проверки единой версии и состава релиза на временной копии проекта."""
+import plistlib
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest.mock import call, patch
 
 import release
 
@@ -32,7 +35,7 @@ class ReleaseTests(unittest.TestCase):
         self.command('check', '--tag', 'v9.0.0-invalid', success=False)
         self.command('bump', 'patch')
         guide = (self.root / 'README.md').read_text(encoding='utf-8')
-        self.assertNotIn(f'minibrowser-{v}-windows', guide)
+        self.assertNotIn(f'minibrowser-{v}-macos-universal.zip', guide)
         self.assertNotIn(f'releases/download/v{v}/', guide)
         self.command('check', success=False)  # нет описания изменений
         (self.root / 'CHANGELOG.md').write_text('## v' + v.rsplit('.', 1)[0] + '.'
@@ -41,18 +44,72 @@ class ReleaseTests(unittest.TestCase):
         shutil.copyfile(release.LOCK, self.root / 'Cargo.lock')
         self.command('check', success=False)
 
+    def test_major_bump_updates_download_and_checksum_links(self):
+        current = release.version()
+        new = str(int(current.split('.')[0]) + 1) + '.0.0'
+        guide = self.root / 'README.md'
+
+        def url(v):
+            return f'{release.PROJECT}/releases/download/v{v}/minibrowser-{v}-macos-universal.zip'
+
+        def body(v):
+            return f'[Mac]({url(v)}) [SHA-256]({url(v)}.sha256) [historical]({url(current + "1")})'
+
+        guide.write_text(body(current), encoding='utf-8')
+        self.command('bump', 'major')
+        self.assertEqual(guide.read_text(encoding='utf-8'), body(new))
+
     def test_assets(self):
         dist = self.root / 'dist'
         dist.mkdir()
-        for name in release.filenames(release.version()).values():
-            f = dist / name
-            f.write_bytes(b'example')
-            (dist / (name + '.sha256')).write_text(release.checksum(f))
+        v = release.version()
+        name = f'minibrowser-{v}-macos-universal.zip'
+        self.assertEqual(release.filenames(v), {'macos': name})
+        archive, digest = dist / name, dist / (name + '.sha256')
+        with zipfile.ZipFile(archive, 'w') as z:
+            for folder, exe in release.BUNDLES:
+                base = Path(release.APP) / folder / 'Contents'
+                z.writestr((base / 'Info.plist').as_posix(), b'fixture')
+                z.writestr((base / 'MacOS' / exe).as_posix(), b'fixture')
+        digest.write_text(release.checksum(archive))
         self.command('verify', 'dist')
-        f.write_bytes(b'changed')
+        extra = dist / 'unexpected'
+        extra.touch()
         self.command('verify', 'dist', success=False)
-        f.unlink()
+        extra.unlink()
+        digest.write_text('incorrect')
         self.command('verify', 'dist', success=False)
+        with zipfile.ZipFile(archive, 'w') as z:
+            z.writestr('minibrowser.app/Contents/Info.plist', b'fixture')
+            z.writestr('minibrowser.app/Contents/MacOS/minibrowser', b'fixture')
+        digest.write_text(release.checksum(archive))
+        self.command('verify', 'dist', success=False)  # missing Desktop helper
+        archive.unlink()
+        self.command('verify', 'dist', success=False)
+
+    def test_both_executables_require_universal_code_and_signatures(self):
+        app = self.root / 'minibrowser.app'
+        version = release.version()
+        expected = []
+        for bundle, exe in [(app, 'minibrowser'), (app / 'Contents/Helpers/Claude Desktop — Окно.app', 'ClaudeUS')]:
+            binary = bundle / 'Contents/MacOS' / exe
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            info = {'CFBundleExecutable': exe, 'CFBundleShortVersionString': version,
+                    'CFBundleVersion': version}
+            (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+            expected.extend([call('lipo', binary, '-verify_arch', 'arm64'),
+                             call('lipo', binary, '-verify_arch', 'x86_64'),
+                             call('codesign', '--verify', '--all-architectures', '--deep', '--strict', bundle)])
+        with patch.object(release, 'run') as run, patch.object(release.subprocess, 'check_output',
+                                                               return_value=f'minibrowser {version}'):
+            release.check_app(app, version)
+            self.assertEqual(run.call_args_list, expected)
+            with self.assertRaises(SystemExit):
+                release.check_app(app, 'invalid-version')
+            (app / release.HELPER / 'Contents/MacOS/ClaudeUS').unlink()
+            with self.assertRaises(SystemExit):
+                release.check_app(app, version)
 
 
 if __name__ == '__main__':

@@ -42,7 +42,7 @@ def test(binary):
             with subprocess.Popen([binary, *args], env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
                 try:
-                    # Вывод должен прийти до закрытия stdin даже у Windows GUI .exe.
+                    # Вывод должен прийти до закрытия stdin.
                     # Тестовые ответы малы и заведомо помещаются в буфер канала.
                     child.wait(timeout=10)
                 finally:

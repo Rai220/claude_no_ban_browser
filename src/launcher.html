@@ -64,15 +64,6 @@
   .guide summary { color:var(--acc); cursor:pointer; font-size:13px; }
   .guide .row { flex-wrap:wrap; align-items:center; }
   #guideNotice { font-size:12px; overflow-wrap:anywhere; }
-  #windowsList { margin:8px 0; padding:0; }
-  .prereq { display:flex; align-items:center; justify-content:space-between; gap:10px;
-    border-top:1px solid var(--line); padding:9px 0; }
-  .prereq small { margin-top:1px; }
-  .prereq button { flex:none; }
-  .prereq .okc { font-size:13px; padding-right:10px; }
-  #windowsMessage { line-height:1.4; font-size:13px; }
-  #winConsent { flex:1; }
-  #winConsent .row { justify-content:flex-end; }
   @media(max-width:640px) {
     header { padding:16px; flex-wrap:wrap; gap:10px; }
     header button { font-size:13px; padding:5px 7px; }
@@ -88,36 +79,11 @@
 <header>
   <h1>Профили</h1>
   <div class="row">
-    <button id="windowsHelp" class="hidden">Настройка Windows</button>
     <button id="serverHelp">Настроить сервер</button>
     <button class="pri" id="add">+ Новый профиль</button>
   </div>
 </header>
 <main id="list"></main>
-
-<dialog id="windowsGuide" class="dlg guide" aria-labelledby="windowsTitle">
-  <div class="head">
-    <h2 id="windowsTitle">Настройка Windows</h2>
-    <button id="windowsClose">Закрыть</button>
-  </div>
-  <div class="steps">
-    <p>Для SSH-профиля нужен OpenSSH Client. Остальные компоненты нужны для установки и запуска приложений.</p>
-    <p>Системные компоненты загружаются напрямую с вашего согласия. Claude и зависимости контейнеров скачиваются через SSH.</p>
-    <div id="windowsList"></div>
-    <p>После установки вернитесь в «Приложения» и нажмите «Проверить снова».</p>
-  </div>
-  <div class="bottom">
-    <span id="windowsMessage" role="status"></span>
-    <button id="windowsRefresh">Проверить снова</button>
-    <div id="winConsent" class="hidden">
-      <p id="windowsPrompt"></p>
-      <div class="row">
-        <button id="windowsCancel">Отмена</button>
-        <button id="windowsAccept" class="pri">Разрешить установку</button>
-      </div>
-    </div>
-  </div>
-</dialog>
 
 <dialog id="guide" class="dlg guide" aria-labelledby="serverTitle">
   <div class="head">
@@ -200,8 +166,8 @@
         <div class="sub" id="keyHint"></div>
         <button class="link" id="newKey">Создать пару ключей…</button>
       </div>
-      <label class="ssh macOnly">В обход VPN</label>
-      <div class="row ssh macOnly" style="align-items:center">
+      <label class="ssh">В обход VPN</label>
+      <div class="row ssh" style="align-items:center">
         <label><input type="checkbox" id="fBypass"> соединяться с сервером через интерфейс</label>
         <input id="fIface" value="en0" size="6" spellcheck="false">
       </div>
@@ -231,10 +197,6 @@ function el(tag, attrs, ...kids) {
   return e;
 }
 
-window.isMac = true;
-if (!window.isMac) {
-  document.querySelectorAll('.macOnly').forEach(e => e.style.display = 'none');
-}
 let PRESETS = [];
 let lastJson = "";
 let confirmDelete = null;   // имя профиля, для которого показан запрос подтверждения
@@ -400,77 +362,6 @@ function setCheck(text, ok) {
   $("checkMsg").className = ok === true ? "okc" : ok === false ? "err" : "sub";
 }
 
-// Only component IDs go to the Windows helper. Commands and package names are fixed in Rust.
-const prerequisites = {
-  ssh: ["OpenSSH Client", "Для туннеля и создания ключей", "Служба обновления Windows", "Установить"],
-  winget: ["WinGet", "Установщик приложений Microsoft", "Microsoft Store", "Открыть Store"],
-  python: ["Python 3.9+", "Для запуска клиентов. Устанавливается Python 3.12 с py.", "WinGet · Python.Python.3.12", "Установить"],
-  wsl: ["WSL 2", "Linux для контейнеров. Нужна виртуализация.", "Microsoft · WSL без дистрибутива", "Установить"],
-  podman: ["Podman CLI", "Достаточно консольной версии", "WinGet · Podman.CLI", "Установить"],
-  machine: ["Машина Podman", "Локальная podman-machine-default без прав root", "Podman · образ виртуальной машины", "Создать"],
-  gpg: ["GnuPG", "Подписи Desktop и Claude Code для Windows", "WinGet · GnuPG.Gpg4win", "Установить"],
-  git: ["Git для Windows", "Для локальных репозиториев и Git Bash", "WinGet · Git.Git", "Установить"],
-  pwsh: ["PowerShell 7", "Для команд Claude Code в Windows", "WinGet · Microsoft.PowerShell", "Установить"],
-};
-let windowsReady = {}, windowsBusy = false, installing = "", pending = "";
-function windowsNote(text, error = false) {
-  $("windowsMessage").textContent = text;
-  $("windowsMessage").className = error ? "err" : "mut";
-}
-function windowsDraw() {
-  const rows = [];
-  for (const [id, [name, detail, source, action]] of Object.entries(prerequisites)) {
-    const ready = windowsReady[id];
-    const needs = id === "machine" ? ["podman", "wsl"] : source.startsWith("WinGet") ? ["winget"] : [];
-    const missing = needs.filter(n => !windowsReady[n]);
-    const reason = !ready && missing.length ? "Сначала установите " + missing.map(n => prerequisites[n][0]).join(" и ") : detail;
-    const active = installing === id;
-    const button = ready ? el("strong", {class:"okc"}, "Готово")
-       : el("button", { disabled: windowsBusy || !!pending || !!missing.length,
-           id: "component-" + id, onclick: () => windowsConfirm(id) }, active ? "Установка…" : action);
-    rows.push(el("div", {class:"prereq"}, el("div", {}, el("strong", {}, name), el("small", {}, reason)), button));
-  }
-  $("windowsList").replaceChildren(...rows);
-  $("windowsRefresh").disabled = windowsBusy;
-  $("windowsRefresh").classList.toggle("hidden", !!pending);
-  $("windowsMessage").classList.toggle("hidden", !!pending);
-  $("winConsent").classList.toggle("hidden", !pending);
-}
-function windowsConfirm(id) {
-  if (windowsBusy || pending || windowsReady[id]) return;
-  const [name, , source] = prerequisites[id];
-  pending = id;
-  const restart = ["wsl", "ssh"].includes(id) ? " Потребуются права администратора. Возможна перезагрузка." :
-    id === "winget" ? " Завершите установку в Microsoft Store." : " Windows может попросить права администратора.";
-  $("windowsPrompt").textContent = name + " · " + source + ". Разрешить прямую загрузку вне SSH?" + restart;
-  windowsDraw();
-  $("windowsCancel").focus();
-}
-function windowsCheck() {
-  if (windowsBusy || pending) return;
-  windowsBusy = true;
-  windowsNote("Проверяю компоненты на этом компьютере…");
-  windowsDraw();
-  send({cmd:"checkWindows"});
-}
-$("windowsHelp").onclick = () => {
-  $("windowsGuide").showModal();
-  windowsCheck();
-};
-$("windowsGuide").onclose = () => { pending = ""; windowsDraw(); };
-$("windowsClose").onclick = () => $("windowsGuide").close();
-$("windowsRefresh").onclick = windowsCheck;
-$("windowsCancel").onclick = () => { pending = ""; windowsDraw(); };
-$("windowsAccept").onclick = () => {
-  if (!pending || windowsBusy || !$("windowsGuide").open) return;
-  installing = pending;
-  pending = "";
-  windowsBusy = true;
-  windowsNote("Следуйте указаниям установщика Windows.");
-  windowsDraw();
-  send({cmd:"installWindows", component:installing, confirmedDirect:true});
-};
-
 // The server console receives only an Ed25519 public key. Never interpolate
 // free-form comments or an SSH profile (which may include user-supplied data).
 let setupScript = "", keyPair = null, generating = false;
@@ -568,22 +459,6 @@ $("guideApply").onclick = () => {
 };
 
 window.ui = {
-  windowsTools(open) {
-    $("windowsHelp").classList.remove("hidden");
-    if (open) $("windowsHelp").click();
-  },
-  windowsStatus(items, error) {
-    windowsReady = Object.fromEntries(items.map(i => [i.id, i.ready]));
-    const all = Object.keys(prerequisites).every(k => windowsReady[k]);
-    const hint = installing === "winget" ? "После установки в Store нажмите «Проверить снова»."
-      : installing === "wsl" ? "Перезагрузите Windows, если система запросила перезагрузку."
-      : installing && !windowsReady[installing] ? "Компонент пока не найден. Перезапустите браузер и проверьте снова."
-      : all ? "Все компоненты готовы." : "Выберите недостающие компоненты.";
-    windowsBusy = false;
-    installing = "";
-    windowsNote(error || hint, !!error);
-    windowsDraw();
-  },
   serverScript(text) { setupScript = text; updateGuide(); },
   keyGenerated(pair, error) {
     if (!generating) return;
@@ -689,7 +564,7 @@ function submitForm(cmd) {
 $("fSave").onclick = () => submitForm("save");
 $("fCheck").onclick = () => submitForm("check");
 document.addEventListener("keydown", (e) => {
-  if ($("guide").open || $("windowsGuide").open || !form || e.isComposing) return;
+  if ($("guide").open || !form || e.isComposing) return;
   if (e.key === "Escape") ui.closeForm();
   if (e.key === "Enter" && e.target?.tagName === "INPUT") {
     e.preventDefault();

@@ -2,13 +2,10 @@
 """Согласованная версия, сборка пакетов и проверка файлов перед публикацией."""
 import argparse
 import hashlib
-import platform
 import plistlib
 import re
-import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -62,7 +59,7 @@ def bump(current, part):
     if guide.exists():
         text = guide.read_text(encoding='utf-8')
         for prefix in ('minibrowser-', 'releases/download/v', 'version=', 'например `'):
-            text = text.replace(prefix + current, prefix + new)
+            text = re.sub(re.escape(prefix + current) + r'(?![0-9])', prefix + new, text)
         guide.write_text(text, encoding='utf-8')
     print(f'v{new} — заполните начало CHANGELOG.md и выполните cargo test --locked')
 
@@ -72,9 +69,7 @@ def run(*args, cwd=ROOT):
 
 
 def filenames(v):
-    stem = f'minibrowser-{v}'
-    return dict(macos=f'{stem}-macos-universal.zip', windows=f'{stem}-windows-x86_64.zip',
-                linux=f'{stem}-linux-x86_64.tar.gz', deb=f'minibrowser_{v}_amd64.deb')
+    return {'macos': f'minibrowser-{v}-macos-universal.zip'}
 
 
 def checksum(path):
@@ -85,82 +80,44 @@ def checksum(path):
     return f'{digest.hexdigest()}  {path.name}\n'
 
 
-def linux_package(v, binary, names, tmp):
-    package = tmp / 'package'
-    for source, dest in [
-        (binary, 'usr/bin/minibrowser'),
-        (ROOT / 'assets/icon.png', 'usr/share/icons/hicolor/1024x1024/apps/minibrowser.png'),
-        (ROOT / 'assets/minibrowser.desktop', 'usr/share/applications/minibrowser.desktop'),
-        (CHANGELOG, 'usr/share/doc/minibrowser/CHANGELOG.md')
-    ]:
-        out = package / dest
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, out)
-    control = package / 'DEBIAN/control'
-    control.parent.mkdir()
-    src = tmp / 'debian'
-    src.mkdir()
-    (src / 'control').write_text('Source: minibrowser\nSection: web\nPriority: optional\n'
-                                 'Maintainer: Rai220 <1329774+Rai220@users.noreply.github.com>\n\n'
-                                 'Package: minibrowser\nArchitecture: amd64\nDescription: minibrowser\n')
-    result = subprocess.check_output(['dpkg-shlibdeps', '-O', str(binary)], cwd=tmp, text=True)
-    deps = next(line.split('=', 1)[1] for line in result.splitlines() if line.startswith('shlibs:Depends='))
-    require('webkit2gtk' in deps, 'Missing WebKitGTK dependency')
-    control.write_text(f'Package: minibrowser\nVersion: {v}\nArchitecture: amd64\nSection: web\n'
-                       f'Priority: optional\nDepends: {deps}\nRecommends: openssh-client\n'
-                       f'Homepage: {PROJECT}\nMaintainer: Rai220 <1329774+Rai220@users.noreply.github.com>\n'
-                       'Description: WebKitGTK browser with per-profile proxies and storage\n')
-    run('dpkg-deb', '--root-owner-group', '--build', package, DIST / names['deb'])
-    with tarfile.open(DIST / names['linux'], 'w:gz') as archive:
-        for item in (binary, CHANGELOG, ROOT / 'assets/icon.png'):
-            archive.add(item, arcname=f'minibrowser-{v}/{item.name}')
-        guide = tmp / 'README.txt'
-        guide.write_text('Запустите ./minibrowser в графическом сеансе Linux. Нужны GTK 3 и WebKitGTK 4.1.\n'
-                         f'Инструкция по установке и настройке профиля — {PROJECT}/blob/v{v}/README.md\n',
-                         encoding='utf-8')
-        archive.add(guide, arcname=f'minibrowser-{v}/README.txt')
+APP = 'minibrowser.app'
+HELPER = 'Contents/Helpers/Claude Desktop — Окно.app'
+BUNDLES = (('', 'minibrowser'), (HELPER, 'ClaudeUS'))
+
+
+def check_app(app, current):
+    for relative, executable in BUNDLES:
+        bundle = app / relative
+        binary = bundle / 'Contents/MacOS' / executable
+        require(bundle.is_dir() and not bundle.is_symlink(), f'Missing application: {bundle.name}')
+        require(binary.is_file() and not binary.is_symlink(), f'Missing executable: {executable}')
+        with (bundle / 'Contents/Info.plist').open('rb') as f:
+            info = plistlib.load(f)
+        require(info.get('CFBundleExecutable') == executable, f'Wrong CFBundleExecutable: {bundle.name}')
+        if not relative:
+            require(info.get('CFBundleShortVersionString') == info.get('CFBundleVersion') == current,
+                    'Wrong macOS version')
+        for arch in ('arm64', 'x86_64'):
+            run('lipo', binary, '-verify_arch', arch)
+        run('codesign', '--verify', '--all-architectures', '--deep', '--strict', bundle)
+    binary = app / 'Contents/MacOS/minibrowser'
+    actual = subprocess.check_output([binary, '--version'], text=True, timeout=20).strip()
+    require(actual == f'minibrowser {current}', f'Unexpected --version output {actual!r}')
 
 
 def pack(current):
-    names = filenames(current)
+    require(sys.platform == 'darwin', 'macOS is required to package minibrowser.app')
+    app = ROOT / 'target/release' / APP
+    check_app(app, current)
     DIST.mkdir(parents=True, exist_ok=True)
-    target = ROOT / 'target/release'
-    if sys.platform == 'darwin':
-        app = target / 'minibrowser.app'
-        with (app / 'Contents/Info.plist').open('rb') as f:
-            info = plistlib.load(f)
-        require(info['CFBundleShortVersionString'] == info['CFBundleVersion'] == current, 'Wrong macOS version')
-        binary = app / 'Contents/MacOS/minibrowser'
-        for arch in ('arm64', 'x86_64'):
-            run('lipo', binary, '-verify_arch', arch)
-        run('codesign', '--verify', '--all-architectures', '--deep', '--strict', app)
-        run('ditto', '-c', '-k', '--norsrc', '--noextattr', '--noacl', '--keepParent', app, DIST / names['macos'])
-        kinds = ('macos',)
-    elif sys.platform == 'win32':
-        require(platform.machine().lower() in ('x86_64', 'amd64'), 'Expected Windows x64')
-        binary = target / 'minibrowser.exe'
-        with zipfile.ZipFile(DIST / names['windows'], 'w', zipfile.ZIP_DEFLATED) as archive:
-            archive.write(binary, 'minibrowser.exe')
-            archive.write(CHANGELOG, 'CHANGELOG.md')
-            archive.writestr('README.txt', 'Распакуйте архив, затем запустите minibrowser.exe.\r\n'
-                             'Нужен Microsoft Edge WebView2 Runtime. Для SSH требуется OpenSSH Client.\r\n'
-                             f'Инструкция — {PROJECT}/blob/v{current}/README.md\r\n')
-        kinds = ('windows',)
-    elif sys.platform == 'linux':
-        require(platform.machine() == 'x86_64', 'Expected Linux x86_64')
-        binary = target / 'minibrowser'
-        with tempfile.TemporaryDirectory() as tmp:
-            linux_package(current, binary, names, Path(tmp))
-        kinds = ('linux', 'deb')
-    else:
-        raise SystemExit(f'Unsupported OS {sys.platform}')
-    actual = subprocess.check_output([binary, '--version'], text=True, timeout=20).strip()
-    require(actual == f'minibrowser {current}', f'Unexpected --version output {actual!r}')
-    for kind in kinds:
-        path = DIST / names[kind]
-        digest = checksum(path)
-        path.with_name(path.name + '.sha256').write_bytes(digest.encode('ascii'))
-        print(digest.strip())
+    path = DIST / filenames(current)['macos']
+    # Create a fresh ZIP to prevent stale files from surviving a subsequent build.
+    with tempfile.TemporaryDirectory(dir=DIST) as tmp:
+        staged = Path(tmp) / path.name
+        run('ditto', '-c', '-k', '--norsrc', '--noextattr', '--noacl', '--keepParent', app, staged)
+        staged.replace(path)
+    path.with_name(path.name + '.sha256').write_bytes(checksum(path).encode('ascii'))
+    verify(DIST, current)
 
 
 def verify(directory, current):
@@ -171,6 +128,16 @@ def verify(directory, current):
     for name in sorted(files):
         digest = checksum(directory / name)
         require((directory / (name + '.sha256')).read_text() == digest, f'Checksum mismatch for {name}')
+        with zipfile.ZipFile(directory / name) as archive:
+            # ditto writes UTF-8 names without always setting the ZIP UTF-8 bit.
+            # Recover the original name bytes for the Cyrillic helper on Python 3.9.
+            contents = [item.filename.encode('utf-8' if item.flag_bits & 0x800 else 'cp437')
+                        for item in archive.infolist()]
+            for relative, executable in BUNDLES:
+                bundle = Path(APP) / relative / 'Contents'
+                for required in (bundle / 'Info.plist', bundle / 'MacOS' / executable):
+                    require(contents.count(required.as_posix().encode('utf-8')) == 1, f'Missing or duplicate entry: {required}')
+            require(archive.testzip() is None, f'Corrupted ZIP: {name}')
         print(digest.strip())
 
 
@@ -181,6 +148,7 @@ if __name__ == '__main__':
     check.add_argument('--tag')
     cmd.add_parser('notes')
     cmd.add_parser('pack')
+    cmd.add_parser('check-app').add_argument('app', type=Path)
     cmd.add_parser('verify').add_argument('directory', type=Path)
     cmd.add_parser('bump').add_argument('part', choices=('major', 'minor', 'patch'))
     args = parser.parse_args()
@@ -195,6 +163,8 @@ if __name__ == '__main__':
             print(v)
         elif args.command == 'pack':
             pack(v)
+        elif args.command == 'check-app':
+            check_app(args.app, v)
         elif args.command == 'verify':
             verify(args.directory, v)
         elif args.command == 'notes':

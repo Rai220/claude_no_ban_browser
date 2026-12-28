@@ -1,26 +1,22 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! minibrowser for macOS. The same signed program handles the browser, terminal
+//! and graphical client. Only Linux guests run the vendor packages.
 
-//! minibrowser — минималистичный браузер на Rust.
-//!
-//! * Рендеринг HTML/CSS/JS — системный WebView через `wry`.
-//! * Первый экран — выбор профиля. Профиль = своё окно и процесс, обязательный
-//!   прокси, свои cookies, пароли, закладки и «личность» (страна, языки, пояс, гео).
-//! * Fail-closed: без прокси профиль не запускается; если прокси недоступен или
-//!   внешний IP не в стране профиля — сеть блокируется.
-//! * Пароли — в зашифрованном хранилище браузера.
+#[cfg(not(target_os = "macos"))]
+compile_error!("minibrowser requires macOS 14 or newer");
 
-mod apps_assets;
+mod apps;
+mod guest;
+mod mac_build;
+mod mac_companion;
+mod mac_viewer;
+mod mac_cli;
+mod mac_desktop;
+mod mac_session;
+mod mac_view;
+mod mac_tools;
 mod browser;
-#[cfg(windows)]
-mod cli_relay;
-#[cfg(windows)]
-mod win_probe;
 mod desktop;
 mod desktop_tunnel;
-#[cfg(windows)]
-mod win;
-#[cfg(windows)]
-mod windows_setup;
 mod flock;
 mod geoip;
 mod macos;
@@ -89,6 +85,10 @@ minibrowser --profile ИМЯ [URL]   сразу открыть профиль
 minibrowser --profile ИМЯ --proxy URL [--preset КОД]
                                   создать профиль (или сменить его прокси/страну)
 minibrowser --list-profiles | --list-presets | --version
+minibrowser --cli ИМЯ [--project ПУТЬ] [--] [параметры CLI]
+minibrowser --desktop-window       открыть окно выбора SSH-профиля
+minibrowser --desktop-install ИМЯ  установить или обновить Desktop через SSH
+minibrowser --desktop-check-update ИМЯ   проверить версию Desktop через SSH
 minibrowser --desktop-profiles     список SSH-профилей для CLI и Desktop (JSON)
 minibrowser --desktop-tunnel ИМЯ STORE_ID
                                   держать туннель до закрытия stdin (статус в stdout)
@@ -190,31 +190,15 @@ fn load_profile(name: &str, args: &Args) -> Result<Profile, String> {
 }
 
 fn main() {
-    #[cfg(target_os = "linux")]
-    // Создаём данные браузера с доступом только для текущего пользователя.
-    unsafe { libc::umask(0o077) };
     let raw: Vec<String> = std::env::args().collect();
-    #[cfg(windows)]
-    match &raw[1..] {
-        [op] if op == "--win-relay" => {
-            std::process::exit(if cli_relay::serve().is_ok() { 0 } else { 12 });
+    if let Some(result) = apps::handle(&raw[1..]) {
+        match result {
+            Ok(code) => std::process::exit(code),
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(1);
+            }
         }
-        [op] if op == "--win-nul" => {
-            let device = std::fs::OpenOptions::new().read(true).write(true).open("NUL");
-            std::process::exit(if device.is_ok() { 0 } else { 23 });
-        }
-        [op, port] if op == "--win-probe" => {
-            let Ok(port) = port.parse::<u16>() else { std::process::exit(2) };
-            if let Err(code) = win_probe::check() { std::process::exit(code.into()); }
-            std::process::exit(if cli_relay::probe(port).is_ok() { 0 } else { 24 });
-        }
-        _ => {}
-    }
-    #[cfg(all(windows, not(debug_assertions)))]
-    if raw.iter().skip(1).any(|arg| matches!(arg.as_str(),
-        "--help" | "-h" | "-V" | "--version" | "--list-profiles" | "--list-presets"
-        | "--desktop-profiles" | "--desktop-tunnel")) {
-        crate::win::attach_console();
     }
     let fail = |code: i32| {
         move |e: String| -> ! {
@@ -224,10 +208,6 @@ fn main() {
     };
     if desktop_tunnel::handle(&raw[1..]) {
         return;
-    }
-    #[cfg(windows)]
-    if raw.len() == 2 && raw[1] == "--windows-setup" {
-        launcher::run();
     }
     // Режим ProxyCommand для ssh: соединение с сервером через заданный интерфейс.
     if raw.get(1).map(String::as_str) == Some("--ssh-transport") && raw.len() == 5 {

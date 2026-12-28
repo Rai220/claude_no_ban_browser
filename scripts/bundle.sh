@@ -1,21 +1,89 @@
 #!/bin/sh
-# Собирает minibrowser.app с иконкой: target/release/minibrowser.app
-#   --install  ещё и установить/обновить /Applications/minibrowser.app
-#   SKIP_BUILD=1  не собирать, а упаковать готовый target/release/minibrowser
-#                 (CI кладёт туда универсальный arm64+x86_64 бинарник)
+# Package the same Rust executable for the browser and the native Desktop window.
+# SKIP_BUILD=1 uses the prebuilt binary, including the universal binary from CI.
 set -eu
 cd "$(dirname "$0")/.."
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--install" ]; }; then
+  echo "Usage: ./scripts/bundle.sh [--install]" >&2
+  exit 2
+fi
 if [ -z "${SKIP_BUILD:-}" ]; then
-  cargo build --release
+  cargo build --locked --release
 fi
 
-APP=target/release/minibrowser.app
-VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/minibrowser "$APP/Contents/MacOS/minibrowser"
-cp assets/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-cat > "$APP/Contents/Info.plist" <<PLIST
+VERSION=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml | head -1)
+test -n "$VERSION"
+BIN=target/release/minibrowser
+test -f "$BIN" && test -x "$BIN" || { echo "Нужен готовый бинарник $BIN" >&2; exit 1; }
+APP="$PWD/target/release/minibrowser.app"
+DEST=/Applications/minibrowser.app
+HELPER='Contents/Helpers/Claude Desktop — Окно.app'
+
+verify() {
+  /usr/bin/codesign --verify --all-architectures --deep --strict "$1/$HELPER"
+  /usr/bin/codesign --verify --all-architectures --deep --strict "$1"
+}
+
+# Stage on the destination filesystem. Keep the previous directory in place
+# until the replacement has been signed and checked. Restore on a failed move.
+cleanup() {
+  if [ -n "$stage" ] && [ -d "$stage" ]; then
+    if [ -d "$stage/previous.app" ] && [ ! -e "$destination" ]; then
+      /bin/mv "$stage/previous.app" "$destination" || {
+        echo "Сохранена предыдущая версия в $stage/previous.app" >&2
+        return 1
+      }
+    fi
+    /usr/bin/find "$stage" -depth -delete
+  fi
+}
+stage=
+destination="$APP"
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+publish() {
+  if [ -L "$destination" ]; then
+    echo "Нельзя заменять символическую ссылку $destination" >&2
+    exit 1
+  fi
+  if [ -e "$destination" ]; then
+    plist="$destination/Contents/Info.plist"
+    if [ ! -f "$destination/Contents/MacOS/minibrowser" ] ||
+       [ "$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$plist")" != local.minibrowser ]; then
+      echo "Каталог $destination занят другим приложением." >&2
+      exit 1
+    fi
+    if [ "$destination" = "$DEST" ]; then
+      if /usr/bin/pgrep -f '^/Applications/minibrowser\.app/Contents/' >/dev/null; then
+        echo "Закройте окна minibrowser перед обновлением." >&2
+        exit 1
+      elif [ "$?" -ne 1 ]; then
+        echo "Не удалось проверить, закрыт ли minibrowser." >&2
+        exit 1
+      fi
+      backup=$(mktemp -d "$PWD/target/minibrowser-backup.XXXXXXXX")
+      /usr/bin/ditto "$destination" "$backup/minibrowser.app"
+      echo "Резервная копия — $backup/minibrowser.app"
+    fi
+    /bin/mv "$destination" "$stage/previous.app"
+  fi
+  /bin/mv "$stage/minibrowser.app" "$destination"
+  cleanup
+  stage=
+}
+
+stage=$(mktemp -d "$PWD/target/release/.bundle.XXXXXXXX")
+browser="$stage/minibrowser.app"
+helper="$browser/$HELPER"
+mkdir -p "$browser/Contents/MacOS" "$browser/Contents/Resources" \
+         "$helper/Contents/MacOS" "$helper/Contents/Resources"
+/bin/cp -X "$BIN" "$browser/Contents/MacOS/minibrowser"
+/bin/cp -X "$BIN" "$helper/Contents/MacOS/ClaudeUS"
+/bin/cp -X assets/AppIcon.icns "$browser/Contents/Resources/AppIcon.icns"
+/bin/cp -X assets/AppIcon.icns "$helper/Contents/Resources/ClaudeUS.icns"
+sed "s/@VERSION@/$VERSION/g" desktop/Info.plist > "$helper/Contents/Info.plist"
+cat > "$browser/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -34,17 +102,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# Подпись ad-hoc, чтобы macOS не ругалась на повреждённый бандл.
-codesign --force --sign - "$APP" >/dev/null 2>&1 || echo "codesign не выполнен (не критично)"
-echo "Готово: $APP"
+
+# Sign nested code first. Never publish a partially signed bundle.
+for bundle in "$helper" "$browser"; do
+  /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
+  /usr/bin/codesign --force --sign - --timestamp=none "$bundle"
+done
+verify "$browser"
+publish
+echo "Готово — $APP"
 
 if [ "${1:-}" = "--install" ]; then
-  DEST=/Applications/minibrowser.app
-  if pgrep -f "$DEST/Contents/MacOS/minibrowser" >/dev/null 2>&1; then
-    echo "minibrowser запущен из $DEST — закройте его окна и повторите" >&2
-    exit 1
-  fi
-  rm -rf "$DEST"
-  ditto "$APP" "$DEST"
-  echo "Установлено: $DEST"
+  destination="$DEST"
+  stage=$(mktemp -d /Applications/.minibrowser.XXXXXXXX)
+  /usr/bin/ditto "$APP" "$stage/minibrowser.app"
+  verify "$stage/minibrowser.app"
+  publish
+  echo "Установлено — $DEST"
 fi

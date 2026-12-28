@@ -70,15 +70,14 @@ pub fn build(browser: bool) -> Menu {
     Menu::with_items(&[&app, &edit, &nav, &bookmarks, &window]).unwrap()
 }
 
-/// На Mac в окне каждого SSH-профиля, доступного Claude US.
-#[cfg(target_os = "macos")]
+/// На Mac в окне каждого SSH-профиля, доступного Claude Desktop.
 pub fn desktop_link(menu: &Menu, linked: bool) {
     let items = menu.items();
     let Some(app) = items.first().and_then(|item| item.as_submenu()) else { return; };
     let current = app.items().into_iter().position(|item| item.id().0 == "desktop_open");
     match (linked, current) {
         (true, None) => {
-            let item = MenuItem::with_id("desktop_open", "Открыть Claude US", true, None);
+            let item = MenuItem::with_id("desktop_open", "Claude Desktop — Окно", true, None);
             let _ = app.insert(&item, 3);
             let sharing = MenuItem::with_id("desktop_tab", TAB_START, true, None);
             let _ = app.insert(&sharing, 4);
@@ -93,10 +92,8 @@ pub fn desktop_link(menu: &Menu, linked: bool) {
     }
 }
 
-#[cfg(target_os = "macos")]
 const TAB_START: &str = "Разрешить Claude доступ к этой вкладке…";
 
-#[cfg(target_os = "macos")]
 pub fn tab_grant(menu: &Menu, active: bool) {
     let items = menu.items();
     let Some(app) = items.first().and_then(|item| item.as_submenu()) else { return; };

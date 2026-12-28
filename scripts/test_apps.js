@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Offline toolbar tests. No downloads, user profiles or native app launches.
+// Offline toolbar tests. No downloads, user profiles or app launches.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -7,7 +7,7 @@ const path = require("node:path");
 const html = fs.readFileSync(path.join(__dirname, "../src/ui.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
-function test(isMac) {
+function test() {
   const messages = [], heights = [];
   class Node {
     constructor(id, tag = "") {
@@ -49,7 +49,7 @@ function test(isMac) {
     }},
   });
   ctx.window = ctx;
-  vm.runInContext(script.replace("window.isMac = true", "window.isMac = " + isMac), ctx);
+  vm.runInContext(script, ctx);
   const {ui} = ctx;
   const click = id => nodes[id].click();
   const escape = () => document.onkeydown({key: "Escape"});
@@ -59,12 +59,13 @@ function test(isMac) {
       desktop: false, cli: false, message: "", error: false, ...changes});
   }
   expect({cmd: "ready"});
-  assert.ok(nodes.appsWindows.hidden);
-  if (!isMac) {
-    ui.windowsTools();
-    click("appsWindows");
-    expect({cmd:"windowsSetup"});
-  }
+  assert.equal((html.match(/<section class="appCard">/g) || []).length, 2);
+  assert.match(html, /Claude Code — Терминал/);
+  assert.match(html, /Claude Desktop — Окно/);
+  assert.match(html, /macOS 14\+.*Podman.*rootless.*GnuPG/);
+  assert.match(html, /~\/Applications/);
+  assert.match(html, /id="desktopOpen">Открыть окно/);
+  assert.match(html, /id="cliOpen">Открыть терминал/);
   status();
   assert.ok(nodes.appsPanel.hidden);
   click("btnApps");
@@ -75,7 +76,8 @@ function test(isMac) {
   status();
   assert.ok(nodes.appsProgress.hidden);
   assert.match(nodes.appsProfile.textContent, /Demo/);
-  assert.equal(nodes.appsMac.textContent.includes("Claude US"), isMac);
+  assert.ok(nodes.projectOpen.hidden && nodes.projectOpen.disabled);
+  assert.deepEqual(Object.keys(nodes).filter(id => id.endsWith("Install")).sort(), ["cliInstall", "desktopInstall"]);
 
   click("desktopInstall");
   assert.match(nodes.appsQuestion.textContent, /Claude Desktop.*SSH.*Demo/);
@@ -120,29 +122,33 @@ function test(isMac) {
   assert.ok(!nodes.cliOpen.hidden && !nodes.cliOpen.disabled);
   click("cliOpen");
   expect({cmd: "appOpen", app: "cli"});
-  status({cli:true, native:true});
+  status({cli: true});
+  assert.ok(!nodes.projectOpen.hidden && !nodes.projectOpen.disabled);
   click("projectOpen");
   expect();
+  assert.match(nodes.appsQuestion.textContent, /читать и изменять/);
+  assert.equal(nodes.appsAccept.textContent, "Выбрать папку…");
+  click("appsCancel");
+  assert.equal(document.activeElement, nodes.projectOpen);
   click("appsAccept");
-  expect({cmd:"appOpen",app:"project"});
-  status({cli:true,native:true});
-  if (!isMac) {
-    click("nativeOpen");
-    expect();
-    assert.match(nodes.appsQuestion.textContent,/Windows/);
-    click("appsCancel");
-    expect();
-    click("nativeOpen");
-    click("appsAccept");
-    expect({cmd:"appOpen",app:"native"});
-    status({cli:true,native:false});
-    click("nativeInstall");
-    click("appsAccept");
-    expect({cmd:"appInstall",app:"native"});
-  }
+  expect();
+  click("projectOpen");
+  click("appsAccept");
+  click("appsAccept");
+  expect({cmd: "appOpen", app: "project"});
+  status({cli: true, desktop: true});
+  click("projectOpen");
+  status({cli: false, desktop: true});
+  assert.ok(nodes.appsConfirm.hidden && nodes.projectOpen.hidden);
+  click("appsAccept");
+  expect();
+  click("desktopInstall");
+  assert.equal(nodes.appsAccept.textContent, "Обновить через SSH");
+  click("appsAccept");
+  expect({cmd: "appInstall", app: "desktop"});
 
-  // Native error messages are rendered as text. Only fixed commands cross back.
-  const error = "<test>Нет Python</test>";
+  // Errors are rendered as text. Only fixed commands cross back.
+  const error = "<test>Нет Podman</test>";
   status({ready: false, error: true, message: error, log:"minibrowser\ncategory=timeout"});
   assert.equal(nodes.appsLog.value, "minibrowser\ncategory=timeout");
   assert.ok(!nodes.appsReport.hidden && !nodes.appsLog.value.includes(error));
@@ -153,7 +159,10 @@ function test(isMac) {
   status({ssh: false});
   assert.ok(nodes.cliInstall.disabled && nodes.desktopInstall.disabled);
   status({country: "DE", cli: true});
-  assert.ok(nodes.cliOpen.disabled && nodes.cliInstall.disabled && !nodes.desktopInstall.disabled);
+  assert.ok(nodes.cliOpen.disabled && nodes.cliInstall.disabled && nodes.projectOpen.disabled && !nodes.desktopInstall.disabled);
+  assert.match(nodes.cliDescription.textContent, /US.*AE/);
+  click("projectOpen");
+  expect();
   click("desktopInstall");
   status({profile: "Another"});
   assert.ok(nodes.appsConfirm.hidden);
@@ -180,6 +189,5 @@ function test(isMac) {
   expect();
 }
 
-test(true);
-test(false);
+test();
 console.log("PASS: app status, SSH confirmation, installation, updates, opening and network guards");

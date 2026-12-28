@@ -1,6 +1,3 @@
-# Scripts executed by Linux guests must use LF even with core.autocrlf.
+# Keep shell scripts and the in-container browser handoff executable on LF.
 *.sh text eol=lf
-cli/claude_us text eol=lf
-cli/claude_uae text eol=lf
 desktop/guest/browser text eol=lf
-*.cmd text eol=crlf

@@ -10,7 +10,8 @@ import threading
 import time
 from pathlib import Path
 
-from test_profiles import close_app, temporary_home
+from tempfile import TemporaryDirectory
+from test_profiles import close_app
 
 HOST = b'mb-network.local'
 URL = 'http://' + HOST.decode() + '/check'
@@ -86,7 +87,7 @@ def launch(env, *args):
 
 
 def test(binary):
-    with temporary_home() as home, socketserver.ThreadingTCPServer(('127.0.0.1', 0), Socks) as server:
+    with TemporaryDirectory() as home, socketserver.ThreadingTCPServer(('127.0.0.1', 0), Socks) as server:
         env = dict(os.environ, MINIBROWSER_HOME=home, MINIBROWSER_DEBUG='1')
         with launch(env, binary) as wait:
             wait('LauncherReady')
@@ -117,8 +118,6 @@ def test(binary):
             print('PASS: launcher, blocked country, SOCKS5, outage, reload via recovered proxy')
         finally:
             server.shutdown()
-            if os.name == 'nt':
-                time.sleep(2)
 
 
 if __name__ == '__main__':

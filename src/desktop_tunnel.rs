@@ -1,4 +1,4 @@
-//! Канал локального клиента Claude US. SSH, его ключи и проверка страны остаются
+//! Канал локального клиента Claude Desktop. SSH, его ключи и проверка страны остаются
 //! в minibrowser. Закрытие stdin снимает только нашу долю общей блокировки.
 use crate::{geoip, profile::Profile, proxy::ProxySettings, tunnel::Tunnel};
 use serde::Serialize;
@@ -16,14 +16,14 @@ const GEO_CHECK: Duration = Duration::from_secs(600);
 const GEO_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Serialize)]
-struct Choice {
-    profile: String,
-    store_id: String,
-    country: String,
-    timezone: String,
+pub(crate) struct Choice {
+    pub(crate) profile: String,
+    pub(crate) store_id: String,
+    pub(crate) country: String,
+    pub(crate) timezone: String,
 }
 
-fn choice(profile: &Profile) -> Option<Choice> {
+pub(crate) fn choice(profile: &Profile) -> Option<Choice> {
     if !profile.proxy.is_ssh() || profile.validate().is_err() {
         return None;
     }
@@ -38,8 +38,7 @@ fn choice(profile: &Profile) -> Option<Choice> {
         return None;
     }
     let name = profile.identity.as_ref().map_or("UTC", |id| id.timezone.as_str());
-    // На Windows нет системной /usr/share/zoneinfo. Для любой ОС отдаём точное
-    // написание IANA, чтобы путь в Linux-контейнере совпадал с учётом регистра.
+    // Сохраняем регистр IANA для пути в Linux-контейнере.
     let (timezone, _) = jiff_tzdb::get(name)?;
     Some(Choice {
         profile: profile.name.clone(),
@@ -49,7 +48,7 @@ fn choice(profile: &Profile) -> Option<Choice> {
     })
 }
 
-fn profile(name: &str, store_id: &str) -> Option<Profile> {
+pub(crate) fn profile(name: &str, store_id: &str) -> Option<Profile> {
     let p = Profile::load(name).ok()?;
     if p.store_id != store_id || choice(&p).is_none() {
         return None;

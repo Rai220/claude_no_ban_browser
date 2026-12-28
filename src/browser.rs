@@ -2,9 +2,7 @@
 
 mod apps;
 mod pages;
-#[cfg(target_os = "macos")]
-mod pair;
-#[cfg(target_os = "macos")]
+pub(crate) mod pair;
 mod tab_control;
 
 use crate::identity::{self, Identity};
@@ -12,7 +10,6 @@ use crate::passwords::{Credential, PasswordStore};
 use crate::profile::{Bookmark, Profile, ProfileLock, Session};
 use crate::proxy::ProxySettings;
 use crate::tunnel::Tunnel;
-#[cfg(target_os = "macos")]
 use crate::ENV_IDENTITY;
 use crate::{geoip, js, menu, spawn_launcher, spawn_profile};
 use serde_json::{Value, json};
@@ -49,11 +46,8 @@ enum UserEvent {
     PopupReady(usize),
     NetStatus(CheckTrigger, Result<NetOk, String>),
     Menu(String),
-    #[cfg(target_os = "macos")]
     DesktopOpen(pair::Request),
-    #[cfg(target_os = "macos")]
     DesktopLink(bool),
-    #[cfg(target_os = "macos")]
     TabControl(Box<tab_control::Event>),
     Activate,
 }
@@ -69,7 +63,6 @@ impl std::fmt::Debug for UserEvent {
                     PageEvent::PageLoad { started: true, .. } => "Started",
                     PageEvent::PageLoad { .. } => "Finished",
                     PageEvent::Title(_) => "Title",
-                    #[cfg(target_os = "macos")]
                     PageEvent::DesktopReturn(_) => "DesktopReturn",
                     PageEvent::Close => "Close",
                 };
@@ -81,11 +74,8 @@ impl std::fmt::Debug for UserEvent {
                 write!(f, "NetStatus({trigger:?}, {state})")
             }
             Self::Menu(id) => write!(f, "Menu({id})"),
-            #[cfg(target_os = "macos")]
             Self::DesktopOpen(_) => f.write_str("DesktopOpen"),
-            #[cfg(target_os = "macos")]
             Self::DesktopLink(_) => f.write_str("DesktopLink"),
-            #[cfg(target_os = "macos")]
             Self::TabControl(_) => f.write_str("TabControl"),
             Self::Apps(_) => f.write_str("Apps"),
             Self::Activate => f.write_str("Activate"),
@@ -97,7 +87,6 @@ enum PageEvent {
     ContentIpc { frame_url: String, body: String },
     PageLoad { started: bool, url: String },
     Title(String),
-    #[cfg(target_os = "macos")]
     DesktopReturn(String),
     Close,
 }
@@ -124,7 +113,6 @@ struct Tab {
     loading: bool,
     view: Option<WebView>,
     opener: Option<usize>,
-    #[cfg(target_os = "macos")]
     close_delegate: Option<objc2::rc::Retained<crate::macos::PopupDelegate>>,
 }
 
@@ -138,7 +126,6 @@ impl Tab {
             loading: false,
             view: None,
             opener: None,
-            #[cfg(target_os = "macos")]
             close_delegate: None,
         }
     }
@@ -180,9 +167,7 @@ struct App {
     pending_cred: Option<(String, Credential)>,
     /// Блокировка профиля; отпускается перед перезапуском окна.
     lock: Option<ProfileLock>,
-    #[cfg(target_os = "macos")]
     desktop: Option<pair::Request>,
-    #[cfg(target_os = "macos")]
     grant: Option<tab_control::Grant>,
 }
 
@@ -321,8 +306,6 @@ impl App {
     fn layout(&self) {
         let (w, h) = self.sizes();
         let th = if self.toolbar_full { h } else { self.toolbar_h.min(h) };
-        #[cfg(target_os = "linux")]
-        self.pages.layout.resize(&self.pages.window, &self.toolbar, th, self.toolbar_full);
         let _ = self.toolbar.set_bounds(Rect {
             position: LogicalPosition::new(0.0, 0.0).into(),
             size: LogicalSize::new(w, th).into(),
@@ -440,7 +423,6 @@ impl App {
 
     fn update_title(&self) {
         let t = Self::window_title(&self.profile, self.exit_info.as_ref(), &self.tabs[self.active].title);
-        #[cfg(target_os = "macos")]
         let t = if self.grant.is_some() { format!("🔴 Claude видит вкладку · {t}") } else { t };
         self.pages.window.set_title(&t);
     }
@@ -470,7 +452,6 @@ impl App {
 
     fn select_tab(&mut self, index: usize) {
         if index == self.active { return; }
-        #[cfg(target_os = "macos")]
         self.revoke();
         if let Some(view) = &self.tabs[self.active].view {
             let _ = view.set_visible(false);
@@ -487,7 +468,6 @@ impl App {
     }
 
     fn close_tab(&mut self, index: usize) {
-        #[cfg(target_os = "macos")]
         {
             self.desktop_cancel_tab(index);
             if index == self.active { self.revoke(); }
@@ -502,7 +482,6 @@ impl App {
     }
 
     fn kill_content(&mut self) {
-        #[cfg(target_os = "macos")]
         { self.desktop = None; self.revoke(); }
         self.pages.block();
         for tab in &mut self.tabs {
@@ -599,8 +578,6 @@ impl App {
         let s = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         match s("cmd").as_str() {
             "ready" => {
-                #[cfg(windows)]
-                self.ui("ui.windowsTools()".into());
                 self.push_net_state();
                 self.push_bookmarks();
                 self.push_tabs();
@@ -612,18 +589,8 @@ impl App {
                 self.layout();
             }
             op @ ("appStatus" | "appInstall" | "appOpen") => self.app_action(op, &s("app")),
-            #[cfg(windows)]
-            "windowsSetup" => {
-                if crate::self_command()
-                    .and_then(|mut c| c.arg("--windows-setup").spawn().map_err(|e| e.to_string()))
-                    .is_err()
-                {
-                    self.toast("Не удалось открыть настройку Windows.", true);
-                }
-            }
             "go" => self.navigate(normalize_input(&s("input"))),
             "home" => {
-                #[cfg(target_os = "macos")]
                 { self.desktop_cancel_tab(self.active); self.revoke(); }
                 self.tabs[self.active] = Tab::new(String::new());
                 self.show_active();
@@ -778,7 +745,6 @@ impl App {
                     return;
                 }
                 self.ui(format!("ui.askSave({}, {})", js(&origin), js(&cred.username)));
-                #[cfg(target_os = "macos")]
                 self.revoke();
                 self.pending_cred = Some((origin, cred));
             }
@@ -818,7 +784,6 @@ impl App {
                 match event {
                     PageEvent::ContentIpc { frame_url, body } => self.on_content(i, &frame_url, &body),
                     PageEvent::PageLoad { started, url } => {
-                        #[cfg(target_os = "macos")]
                         if started && i == self.active { self.revoke(); }
                         if !url.is_empty() {
                             self.tabs[i].url = url;
@@ -834,16 +799,12 @@ impl App {
                         self.tabs[i].title = t;
                         self.push_tabs();
                     }
-                    #[cfg(target_os = "macos")]
                     PageEvent::DesktopReturn(url) => self.desktop_return(i, &url),
                     PageEvent::Close => self.close_tab(i),
                 }
             }
-            #[cfg(target_os = "macos")]
             UserEvent::DesktopOpen(request) => self.desktop_open(request),
-            #[cfg(target_os = "macos")]
             UserEvent::TabControl(_) => (),
-            #[cfg(target_os = "macos")]
             UserEvent::DesktopLink(_) => (), // Обрабатывается в цикле событий окна.
             UserEvent::Activate => {
                 self.pages.window.set_minimized(false);
@@ -869,7 +830,6 @@ impl App {
                     Ok(_) => NetState::Ok,
                     Err(e) => NetState::Down(e),
                 });
-                #[cfg(target_os = "macos")]
                 self.desktop_ready();
                 // Даже если ошибка не изменилась и set_net не обновил интерфейс.
                 if trigger == CheckTrigger::RetryButton {
@@ -881,10 +841,9 @@ impl App {
                 }
             }
             UserEvent::Menu(id) => match id.as_str() {
-                #[cfg(target_os = "macos")]
                 "desktop_open" => {
                     if !pair::launch(&self.profile) {
-                        self.toast("Не удалось открыть Claude US. Проверьте установку и привязку профиля.", true);
+                        self.toast("Не удалось открыть Claude Desktop. Проверьте установку и привязку профиля.", true);
                     }
                 }
                 "tab_new" => self.new_tab(String::new()),
@@ -920,7 +879,6 @@ impl App {
 
 /// На macOS WebKit берёт navigator.language и Accept-Language из настроек
 /// процесса, поэтому перезапускаем себя с -AppleLanguages/-AppleLocale профиля.
-#[cfg(target_os = "macos")]
 pub fn reexec_with_identity(profile: &Profile, url: &Option<String>) {
     use std::os::unix::process::CommandExt;
     let Some(id) = &profile.identity else { return };
@@ -940,9 +898,6 @@ pub fn reexec_with_identity(profile: &Profile, url: &Option<String>) {
     eprintln!("не удалось применить язык профиля: {err}");
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn reexec_with_identity(_: &Profile, _: &Option<String>) {}
-
 /// Открывает окно профиля в этом процессе (возвращается только при ошибке).
 pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     // Прокси обязателен — без него окно не открывается.
@@ -950,7 +905,6 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     profile.check_storage()?;
     let lock = profile.lock()?;
     // Cookies и кэш прежних версий — из ~/Library/WebKit в каталог профиля.
-    #[cfg(target_os = "macos")]
     if crate::macos::custom_store_supported() {
         profile.migrate_legacy_store()?;
     }
@@ -960,7 +914,6 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     let events = event_loop.create_proxy();
 
     let menu = menu::build(true);
-    #[cfg(target_os = "macos")]
     menu.init_for_nsapp();
     {
         let ev = events.clone();
@@ -979,17 +932,16 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         .build(&event_loop)
         .expect("не удалось создать окно");
 
-    let layout = crate::desktop::Layout::new(&window, &menu)?;
-    crate::desktop::set_icon(&window);
+    crate::macos::set_app_icon();
     let toolbar = {
         let ev = events.clone();
-        let mut context = crate::desktop::local_context();
+        let mut context = wry::WebContext::default();
         let builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_bounds(Rect {
                 position: LogicalPosition::new(0.0, 0.0).into(),
                 size: LogicalSize::new(w, TOOLBAR_HEIGHT).into(),
             })
-            .with_html(crate::desktop::local_html(UI_HTML))
+            .with_html(UI_HTML)
             // Свои страницы ничего не хранят — ничего и не пишется в ~/Library/WebKit.
             .with_incognito(true)
             .with_ipc_handler(move |req: wry::http::Request<String>| {
@@ -998,14 +950,8 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
             // Интерфейс браузера никогда не уходит в сеть.
             .with_navigation_handler(crate::desktop::local_navigation())
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
-        layout.toolbar(builder, &window).map_err(|e| format!("не удалось создать панель: {e}"))?
+        builder.build_as_child(&window).map_err(|e| format!("не удалось создать панель: {e}"))?
     };
-
-    #[cfg(windows)]
-    crate::win::shortcuts(&toolbar, {
-        let ev = events.clone();
-        move |cmd| { let _ = ev.send_event(UserEvent::Menu(cmd.into())); }
-    })?;
 
     // Запросы лаунчера «показать окно» (кнопка «Открыть» у уже открытого профиля).
     {
@@ -1023,7 +969,7 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     }
 
     let mut app = App {
-        pages: pages::Pages::new(window, layout, events.clone(), &profile)?,
+        pages: pages::Pages::new(window, events.clone(), &profile)?,
         toolbar,
         apps: apps::State::default(),
         tabs: vec![Tab::new(url.unwrap_or_default())],
@@ -1039,16 +985,12 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
         toolbar_full: false,
         pending_cred: None,
         lock: Some(lock),
-        #[cfg(target_os = "macos")]
         desktop: None,
-        #[cfg(target_os = "macos")]
         grant: None,
         profile,
     };
 
-    #[cfg(target_os = "macos")]
     pair::watch(&app.profile, events.clone());
-    #[cfg(target_os = "macos")]
     let event_proxy = events.clone();
     let country = app.profile.identity.as_ref().map(|i| i.country.clone());
     if macos_major_version().is_some_and(|v| v < 14) {
@@ -1069,17 +1011,13 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _keep_menu_alive = &menu;
-        #[cfg(target_os = "macos")]
         let active = app.grant.is_some();
         match event {
-            #[cfg(target_os = "macos")]
             Event::UserEvent(UserEvent::DesktopLink(linked)) => {
                 if !linked { app.revoke(); }
                 menu::desktop_link(&menu, linked);
             }
-            #[cfg(target_os = "macos")]
             Event::UserEvent(UserEvent::Menu(id)) if id == "desktop_tab" => app.toggle_grant(event_proxy.clone()),
-            #[cfg(target_os = "macos")]
             Event::UserEvent(UserEvent::TabControl(control)) => app.control(*control),
             Event::UserEvent(ev) => app.handle(ev),
             Event::WindowEvent { event: WindowEvent::Resized(_), .. }
@@ -1094,7 +1032,6 @@ pub fn run(profile: Profile, url: Option<String>) -> Result<(), String> {
             Event::LoopDestroyed => app.on_close(),
             _ => {}
         }
-        #[cfg(target_os = "macos")]
         {
             app.validate_grant();
             if active != app.grant.is_some() {
@@ -1130,7 +1067,6 @@ mod tests {
             UserEvent::ToolbarIpc(url.into()),
             UserEvent::Page(1, PageEvent::PageLoad { started: true, url: url.into() }),
             UserEvent::Page(1, PageEvent::Title(url.into())),
-            #[cfg(target_os = "macos")]
             UserEvent::Page(1, PageEvent::DesktopReturn(url.into())),
             UserEvent::Page(2, PageEvent::ContentIpc {
                 frame_url: url.into(),

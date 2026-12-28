@@ -13,8 +13,6 @@
 //! интерфейсу через IP_BOUND_IF, без запасного пути через VPN.
 
 use crate::profile::base_dir;
-#[cfg(windows)]
-use crate::win::{is_ssh_process, kill_ssh};
 use crate::proxy::ProxySettings;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -24,15 +22,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 fn ssh_command() -> Command {
     Command::new("/usr/bin/ssh")
 }
 
-#[cfg(windows)]
-fn ssh_command() -> Command {
-    crate::win::ssh_command()
-}
 const START_TIMEOUT: Duration = Duration::from_secs(25);
 
 // ---------------------------------------------------------------- ~/.ssh/config
@@ -121,10 +114,6 @@ fn expand_tilde(p: &str) -> String {
 
 /// Определяет, как подключаться: подбирает Host из ~/.ssh/config и ключ.
 pub fn resolve(p: &ProxySettings) -> Result<Resolved, String> {
-    #[cfg(windows)]
-    if !crate::win::ssh_path().is_file() {
-        return Err("установите OpenSSH Client в дополнительных компонентах Windows".into());
-    }
     let host = p.host.trim();
     let aliases = config_aliases();
     let alias = if aliases.iter().any(|a| a == host) {
@@ -272,7 +261,6 @@ fn write_state(id: &str, s: &State) -> Result<(), String> {
         .map_err(|e| format!("не удалось сохранить состояние SSH: {e}"))
 }
 
-#[cfg(unix)]
 fn is_ssh_process(pid: i32) -> bool {
     if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
         return false;
@@ -283,7 +271,6 @@ fn is_ssh_process(pid: i32) -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with("ssh"))
 }
 
-#[cfg(unix)]
 fn kill_ssh(pid: i32) {
     if is_ssh_process(pid) {
         unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -477,7 +464,6 @@ impl Tunnel {
             .env_remove(crate::ENV_IDENTITY)
             .env_remove("TZ");
         // Отдельная группа процессов: Ctrl+C в терминале не роняет общий туннель.
-        #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         cmd.spawn().map_err(|e| format!("не удалось запустить ssh: {e}"))
     }
@@ -599,7 +585,6 @@ pub fn run_transport(host: &str, port: &str, iface: &str) -> ! {
     std::process::exit(0)
 }
 
-#[cfg(target_os = "macos")]
 fn connect_bound(host: &str, port: u16, iface: &str) -> Result<TcpStream, String> {
     use std::net::ToSocketAddrs;
     use std::os::fd::FromRawFd;
@@ -642,7 +627,6 @@ fn connect_bound(host: &str, port: u16, iface: &str) -> Result<TcpStream, String
     Err(last)
 }
 
-#[cfg(target_os = "macos")]
 fn connect_with_timeout(sock: &TcpStream, addr: &SocketAddr) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     let fd = sock.as_raw_fd();
@@ -651,7 +635,6 @@ fn connect_with_timeout(sock: &TcpStream, addr: &SocketAddr) -> std::io::Result<
     if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
-#[cfg(target_os = "macos")]
 fn sockaddr_of(addr: &SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let len = match addr {
@@ -680,11 +663,6 @@ fn sockaddr_of(addr: &SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
         }
     };
     (storage, len as libc::socklen_t)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn connect_bound(_host: &str, _port: u16, _iface: &str) -> Result<TcpStream, String> {
-    Err("привязка к интерфейсу доступна только в macOS".into())
 }
 
 #[cfg(test)]

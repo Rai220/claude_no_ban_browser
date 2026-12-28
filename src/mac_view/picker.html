@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Desktop — Окно</title>
+<style>
+:root { color-scheme:light dark; --paper:#f7f6f2; --ink:#292721; --muted:#666158; --line:#dbd7cf; --card:#fff; --accent:#a14627 }
+@media(prefers-color-scheme:dark){ :root { --paper:#20201e; --ink:#efeee9; --muted:#c2beb4; --line:#54514b; --card:#2b2b28; --accent:#bb5836 } }
+* { box-sizing:border-box }
+body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--paper); color:var(--ink); font:14px/1.4 -apple-system, system-ui, sans-serif; padding:22px }
+main { width:min(440px,90vw) }
+h1 { font-size:24px; line-height:1.2; letter-spacing:-.5px; font-weight:600; margin:0 0 18px }
+label { display:block; font-weight:550; margin:14px 0 6px }
+select,button { display:block; width:100%; font:inherit; border-radius:9px; padding:10px 12px; border:1px solid var(--line); color:inherit; background:var(--card) }
+select { font-size:15px }
+button { background:var(--accent); border:none; color:white; font-weight:600; cursor:pointer; margin-top:20px }
+button:disabled { opacity:.6 }
+p { margin:6px 0 0; font-size:13px; color:var(--muted) }
+#loading { text-align:center; overflow-wrap:anywhere }
+#spinner { width:28px; height:28px; border:3px solid var(--line); border-top-color:var(--accent); border-radius:50%; margin:0 auto 15px; animation:spin .9s linear infinite }
+@keyframes spin { to {transform:rotate(360deg)} }
+</style>
+<main>
+<section id="loading" role="status"><div id="spinner"></div><div id="message">Запускаю Claude Desktop…</div></section>
+<section id="selection" hidden>
+<h1>Выберите SSH-туннель</h1>
+<label for="profile">Профиль minibrowser</label>
+<select id="profile"></select>
+<p>Вход в Claude откроется в этом же профиле.</p>
+<label for="files">Домашняя папка Mac</label>
+<select id="files">
+<option value="off">Не подключать</option>
+<option value="ro">Только чтение</option>
+<option value="rw">Чтение и запись</option>
+</select>
+<p id="hint"></p>
+<button id="go">Подключиться</button>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const files = $("files"), profile = $("profile");
+function statusText(text) { $("message").textContent = text; }
+function showMode() {
+  $("hint").textContent = {
+    off:"В окне вложений будут видны только файлы контейнера.",
+    ro:"Вложения доступны через раздел Mac. Изменять файлы на диске нельзя.",
+    rw:"Процессы клиента смогут читать, изменять и удалять файлы домашней папки без дополнительных запросов. Настройка сохранится для профиля."
+  }[files.value];
+}
+function choose(rows, selected) {
+  profile.replaceChildren(...rows.map((row,i) => new Option([row.profile,row.country,row.timezone].filter(Boolean).join(" · "),String(i))));
+  profile.onchange = () => { files.value = rows[profile.selectedIndex].access; showMode(); };
+  files.onchange = showMode;
+  profile.selectedIndex = selected;
+  profile.onchange();
+  $("loading").hidden = true;
+  $("selection").hidden = false;
+  profile.focus();
+}
+$("go").onclick = () => {
+  if ($("selection").hidden || profile.selectedIndex < 0) return;
+  $("selection").hidden = true;
+  $("loading").hidden = false;
+  statusText("Подключаюсь к выбранному профилю…");
+  window.ipc.postMessage(JSON.stringify({index:profile.selectedIndex,mode:files.value}));
+};
+</script>
+</html>

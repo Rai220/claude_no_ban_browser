@@ -14,203 +14,85 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  versions:
-    runs-on: ubuntu-24.04
+  check:
+    name: macOS · версия, Clippy и тесты
+    runs-on: macos-26-intel
     outputs:
       version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v5
-      - name: Проверка версий проекта и тега
+      - name: Проверка версии и тега
         id: release
         run: |
-          args=()
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then args+=(--tag "$GITHUB_REF_NAME"); fi
-          version=$(python3 scripts/release.py check "${args[@]}")
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            version=$(python3 -B scripts/release.py check --tag "$GITHUB_REF_NAME")
+          else
+            version=$(python3 -B scripts/release.py check)
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          python3 scripts/test_release.py
-          python3 -B desktop/test_companion.py
+          python3 -B scripts/test_release.py
+      - name: Проверки интерфейса и серверных скриптов
+        run: |
           node scripts/test_launcher.js
           node scripts/test_apps.js
-
-  portable:
-    name: CLI + Desktop · ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025, macos-26-intel]
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Offline CLI, image builder, tunnel pipes and portable UI
-        shell: bash
-        env:
-          PYTHONUTF8: '1'
-        run: |
-          set -eu
-          python -IB cli/test_cli.py
-          python -IB desktop/test_build_portable.py
-          python -IB desktop/test_portable.py
-          python -IB desktop/test_download.py
-          python -IB desktop/test_updates.py
-          python -IB desktop/test_app_terminal.py
-          python -IB desktop/test_browser_apps.py
-          python -IB desktop/test_diagnostics.py
-          python -IB desktop/test_win_release.py
-          python -IB desktop/test_win_cli.py
-          python -IB server/test_server.py
-          python -B desktop/test_bridge.py
-          python -IB desktop/portable.py --help
-          python -IB cli/launch.py --help
-
-  desktop:
-    name: ${{ matrix.platform }} x86-64
-    needs: versions
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux
-          - os: windows-2025
-            platform: windows
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    env:
-      VERSION: ${{ needs.versions.outputs.version }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: GTK, WebKitGTK и виртуальный дисплей
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libxdo-dev dbus-x11 xvfb xauth dpkg-dev desktop-file-utils
-          desktop-file-validate assets/minibrowser.desktop
-      - name: Clippy, тесты и сборка
-        shell: bash
-        run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
-          cargo build --locked --release
-      - name: Пакеты и проверка Linux
-        if: runner.os == 'Linux'
-        timeout-minutes: 7
-        env:
-          LIBGL_ALWAYS_SOFTWARE: '1'
-          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
-          NO_AT_BRIDGE: '1'
-        run: |
-          python3 scripts/release.py pack
-          deb="target/dist/minibrowser_${VERSION}_amd64.deb"
-          test "$(dpkg-deb -f "$deb" Version)" = "$VERSION"
-          sudo apt-get install -y "./$deb"
-          tar -xzf "target/dist/minibrowser-${VERSION}-linux-x86_64.tar.gz" -C "$RUNNER_TEMP"
-          bin="$RUNNER_TEMP/minibrowser-${VERSION}/minibrowser"
-          cmp "$bin" /usr/bin/minibrowser
-          test "$("$bin" --version)" = "minibrowser $VERSION"
-          python3 scripts/test_desktop_profiles.py /usr/bin/minibrowser
-          dbus-run-session -- xvfb-run -a python3 scripts/test_profiles.py /usr/bin/minibrowser
-          dbus-run-session -- xvfb-run -a python3 scripts/test_network.py "$bin"
-      - name: ZIP и проверка Windows
-        if: runner.os == 'Windows'
-        timeout-minutes: 7
-        run: |
-          python scripts/release.py pack
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Expand-Archive "target/dist/minibrowser-$env:VERSION-windows-x86_64.zip" "$env:RUNNER_TEMP/minibrowser"
-          $bin = "$env:RUNNER_TEMP/minibrowser/minibrowser.exe"
-          if ((Get-Item $bin).VersionInfo.ProductVersion -ne $env:VERSION) { throw "Wrong exe version" }
-          python -IB scripts/test_native_windows.py $bin
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python scripts/test_desktop_profiles.py $bin
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python scripts/test_profiles.py $bin
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python scripts/test_network.py $bin
-      - uses: actions/upload-artifact@v7
-        with:
-          name: minibrowser-${{ env.VERSION }}-${{ matrix.platform }}-x86_64
-          path: target/dist/*
-          if-no-files-found: error
-
-  # Обе задачи используют Intel из-за очередей на ARM64 (macos-latest).
-  # В универсальную сборку по-прежнему входят arm64 и x86_64.
-  check:
-    needs: versions
-    name: macOS · Clippy и тесты
-    runs-on: macos-26-intel
-    steps:
-      - uses: actions/checkout@v5
+          node scripts/test_geolocation.js
+          swift scripts/test_geolocation.swift
+          python3 -IB server/test_server.py
+          (cd desktop && python3 -B -m unittest test_tools_server test_mac_places)
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - name: macOS · offline Desktop checks (no Claude package)
-        run: |
-          python3 -B -m unittest discover -s desktop -p 'test_*.py'
-          node scripts/test_geolocation.js
-          swift scripts/test_geolocation.swift
-          cp desktop/Viewer.swift "$RUNNER_TEMP/main.swift"
-          swiftc -typecheck -target x86_64-apple-macosx14.0 "$RUNNER_TEMP/main.swift" desktop/MacAccess.swift desktop/MacScreen.swift
 
   bundle:
-    name: Сборка minibrowser.app (universal)
-    needs: [versions, check]
+    name: Сборка minibrowser.app для Apple Silicon и Intel
+    needs: check
     runs-on: macos-26-intel
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-
-      - name: Сборка под Apple Silicon и Intel
+      - name: Создание универсального приложения
         run: |
           cargo build --locked --release --target aarch64-apple-darwin
           cargo build --locked --release --target x86_64-apple-darwin
-
-      - name: Универсальный бинарник и .app
-        run: |
           mkdir -p target/release
           lipo -create \
             target/aarch64-apple-darwin/release/minibrowser \
             target/x86_64-apple-darwin/release/minibrowser \
             -output target/release/minibrowser
-          lipo -info target/release/minibrowser
           SKIP_BUILD=1 ./scripts/bundle.sh
-      - name: Проверка приложения и упаковка
+      - name: Упаковка и проверка подписей обеих программ после распаковки
+        run: |
+          python3 -B scripts/release.py pack
+          ditto -x -k "target/dist/minibrowser-$VERSION-macos-universal.zip" "$RUNNER_TEMP/unpacked"
+          python3 -B scripts/release.py check-app "$RUNNER_TEMP/unpacked/minibrowser.app"
+      - name: Проверка профилей и сети в распакованной сборке
         timeout-minutes: 7
         run: |
-          python3 scripts/release.py pack
-          bin=target/release/minibrowser.app/Contents/MacOS/minibrowser
-          python3 scripts/test_desktop_profiles.py "$bin"
-          python3 scripts/test_profiles.py "$bin"
-          python3 scripts/test_network.py "$bin"
-          python3 scripts/test_popups.py "$bin"
-          python3 scripts/test_transport.py "$bin"
-
+          bin="$RUNNER_TEMP/unpacked/minibrowser.app/Contents/MacOS/minibrowser"
+          python3 -B scripts/test_desktop_profiles.py "$bin"
+          python3 -B scripts/test_profiles.py "$bin"
+          python3 -B scripts/test_network.py "$bin"
+          python3 -B scripts/test_popups.py "$bin"
+          python3 -B scripts/test_transport.py "$bin"
       - uses: actions/upload-artifact@v7
         with:
-          name: minibrowser-${{ needs.versions.outputs.version }}-macos-universal
+          name: minibrowser-${{ env.VERSION }}-macos-universal
           path: target/dist/*
           if-no-files-found: error
 
   release:
     name: Публикация релиза
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [desktop, bundle, portable]
-    runs-on: ubuntu-24.04
+    needs: [check, bundle]
+    runs-on: macos-26-intel
     permissions:
       contents: write
     steps:
@@ -219,15 +101,16 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
+          name: minibrowser-${{ needs.check.outputs.version }}-macos-universal
           path: dist
-          merge-multiple: true
       - name: Проверка комплекта файлов
         run: |
-          python3 scripts/release.py check --tag "$GITHUB_REF_NAME"
-          python3 scripts/release.py verify dist
-          python3 scripts/release.py notes > notes.md
+          python3 -B scripts/release.py check --tag "$GITHUB_REF_NAME"
+          python3 -B scripts/release.py verify dist
+          python3 -B scripts/release.py notes > notes.md
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "minibrowser $GITHUB_REF_NAME" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "minibrowser $GITHUB_REF_NAME" --notes-file notes.md

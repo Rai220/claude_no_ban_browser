@@ -1,6 +1,6 @@
 [package]
 name = "minibrowser"
-version = "0.6.0"
+version = "1.0.0"
 edition = "2024"
 
 [dependencies]
@@ -12,32 +12,21 @@ libc = "0.2.191"
 muda = "0.22.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+icu_properties = "2.4"
+base64 = "0.22"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+time = { version = "0.3", features = ["parsing"] }
 tao = "0.38.0"
 ureq = { version = "3.6.0", features = ["socks-proxy", "json"] }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 wry = { version = "0.58.2", features = ["mac-proxy"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.19"
-webkit2gtk = { version = "3.1", features = ["v2_40"] }
-
-[target.'cfg(windows)'.dependencies]
-webview2-com = "0.39.1"
-windows-core = "0.62.2"
-windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading",
-    "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_WindowsProgramming",
-    "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_System_Console", "Win32_Security", "Win32_Security_Authorization",
-] }
-
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSImage", "NSAlert", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSBitmapImageRep", "NSImageRep", "NSButton", "NSControl", "NSView", "NSResponder", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSUUID"] }
-objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebView", "WKSnapshotConfiguration", "WKContentWorld", "WKFrameInfo", "block2", "WKUIDelegate", "WKUserContentController", "objc2-app-kit"] }
-
-[target.'cfg(windows)'.build-dependencies]
-winresource = { version = "0.1.34", default-features = false }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSImage", "NSAlert", "NSOpenPanel", "NSPasteboard", "NSImageView", "NSSavePanel", "NSPanel", "NSWindow", "NSBitmapImageRep", "NSImageRep", "NSButton", "NSControl", "NSView", "NSResponder", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSUUID", "NSLocale", "NSGeometry", "NSUserDefaults"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebView", "WKSnapshotConfiguration", "WKContentWorld", "WKFrameInfo", "block2", "WKUIDelegate", "WKContentRuleListStore", "WKContentRuleList", "WKUserContentController", "objc2-app-kit"] }

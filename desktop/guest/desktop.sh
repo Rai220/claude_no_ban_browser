@@ -8,17 +8,11 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
         export GSETTINGS_SCHEMA_DIR
         cd -- "$MAC_HOME"
     fi
-    if [ "${MB_PORTABLE:-0}" = 1 ] && [ -d /workspace ]; then
-        if [ ! -e "$HOME/Workspace" ] && [ ! -L "$HOME/Workspace" ]; then
-            ln -s /workspace "$HOME/Workspace"
-        fi
-        cd /workspace
-    fi
     exec dbus-run-session -- /bin/sh /opt/desktop.sh
 fi
 # All sockets live inside a network namespace containing only lo.
 Xtigervnc :1 -localhost yes -rfbport -1 -rfbunixpath /tmp/desktop.rfb -SecurityTypes None -nolisten tcp \
-    -geometry 1200x820 -depth 24 -desktop 'Claude US' -SendPrimary=0 -SetPrimary=0 \
+    -geometry 1200x820 -depth 24 -desktop 'Claude Desktop' -SendPrimary=0 -SetPrimary=0 \
     -AlwaysShared=1 -NeverShared=0 > /tmp/vnc.log 2>&1 &
 for i in $(seq 1 100); do
     if xdpyinfo >/dev/null 2>&1; then break; fi

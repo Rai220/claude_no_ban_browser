@@ -1,8 +1,10 @@
 //! Only the trusted toolbar may submit actions. Profiles and executable paths come from Rust.
 use super::{App, NetState, Profile, UserEvent, js, json};
-use serde::Deserialize;
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use crate::{
+    apps::{self, Context, Reporter},
+    mac_cli, mac_desktop,
+};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -10,7 +12,6 @@ pub(super) struct State {
     busy: &'static str,
     desktop: bool,
     cli: bool,
-    native: bool,
     message: String,
     downloaded: Option<u64>,
     total: Option<u64>,
@@ -20,18 +21,16 @@ pub(super) struct State {
     log: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
 pub(super) struct Update {
     done: bool,
     message: String,
     downloaded: Option<u64>,
     total: Option<u64>,
     diagnostic: Option<String>,
-    #[serde(default)]
     error: bool,
     desktop: Option<bool>,
     cli: Option<bool>,
-    native: Option<bool>,
 }
 
 impl State {
@@ -39,15 +38,23 @@ impl State {
         self.started = Some(Instant::now());
         self.operation = task;
         if task != "status" || self.log.is_empty() {
-            self.log = vec![format!("minibrowser {} | {} {} | {} | SSH",
-                env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH, task)];
+            self.log = vec![format!(
+                "minibrowser {} | {} {} | {} | SSH",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                task
+            )];
         }
     }
 
     fn record(&mut self, entry: &str) {
         let Some(start) = self.started else { return };
-        if self.log.len() >= 120 { self.log.remove(1); }
-        self.log.push(format!("+{:.1}s  {entry}", start.elapsed().as_secs_f32()));
+        if self.log.len() >= 120 {
+            self.log.remove(1);
+        }
+        self.log
+            .push(format!("+{:.1}s  {entry}", start.elapsed().as_secs_f32()));
     }
 }
 
@@ -59,10 +66,6 @@ fn action(cmd: &str, target: &str) -> Option<(&'static str, &'static str)> {
         ("appInstall", "cli") => ("install-cli", "cli"),
         ("appOpen", "cli") => ("open-cli", "cli"),
         ("appOpen", "project") => ("open-project", "cli"),
-        #[cfg(windows)]
-        ("appInstall", "native") => ("install-native", "native"),
-        #[cfg(windows)]
-        ("appOpen", "native") => ("open-native", "native"),
         _ => return None,
     })
 }
@@ -78,18 +81,20 @@ impl App {
             "busy": s.busy, "error": s.error, "message": s.message,
             "downloaded": s.downloaded, "total": s.total,
             "log": s.log.join("\n"),
-            "desktop": s.desktop, "cli": s.cli, "native": s.native,
+            "desktop": s.desktop, "cli": s.cli,
         });
         self.ui(format!("ui.apps({})", js(info)));
     }
 
     pub(super) fn app_action(&mut self, cmd: &str, target: &str) {
-        let Some((task, busy)) = action(cmd, target) else { return };
+        let Some((task, busy)) = action(cmd, target) else {
+            return;
+        };
         if !self.apps.busy.is_empty() || self.net != NetState::Ok || !self.profile.proxy.is_ssh() {
             self.apps_status();
             return;
         }
-        let project = if matches!(task, "open-native" | "open-project") {
+        let project = if task == "open-project" {
             match crate::key_picker::choose_project(&self.pages.window) {
                 Ok(Some(folder)) => Some(folder),
                 result => {
@@ -99,7 +104,9 @@ impl App {
                     return;
                 }
             }
-        } else { None };
+        } else {
+            None
+        };
         self.apps.busy = busy;
         self.apps.begin(task);
         self.apps.downloaded = None;
@@ -110,11 +117,40 @@ impl App {
         let profile = self.profile.clone();
         let events = self.pages.events.clone();
         std::thread::spawn(move || {
-            let send = |status| { let _ = events.send_event(UserEvent::Apps(status)); };
-            if let Err(message) = run(&profile, task, project.as_deref(), &send) {
-                send(Update { done: true, error: true, message, desktop: None, cli: None, native: None,
-                              downloaded: None, total: None, diagnostic: Some("launcher=helper_unavailable".into()) });
-            }
+            let notify = events.clone();
+            let last = Mutex::new(String::new());
+            let progress: Reporter = Arc::new(move |text, downloaded, total| {
+                let stage = category(text);
+                let mut old = last.lock().unwrap();
+                let step = match (downloaded, total) {
+                    (Some(n), Some(t)) if t > 0 => format!("stage={stage} percent={}", n * 10 / t * 10),
+                    _ => format!("stage={stage}"),
+                };
+                let diagnostic = if step != *old {
+                    *old = step.clone();
+                    Some(step)
+                } else {
+                    None
+                };
+                let _ = notify.send_event(UserEvent::Apps(Update {
+                    message: text.into(),
+                    downloaded,
+                    total,
+                    diagnostic,
+                    ..Default::default()
+                }));
+            });
+            let update = match run(profile, task, project.as_deref(), progress) {
+                Ok(update) => update,
+                Err(message) => Update {
+                    done: true,
+                    error: true,
+                    diagnostic: Some(format!("error={}", category(&message))),
+                    message,
+                    ..Default::default()
+                },
+            };
+            let _ = events.send_event(UserEvent::Apps(update));
         });
     }
 
@@ -131,7 +167,11 @@ impl App {
         self.apps.total = update.total;
         if update.done {
             if update.error || self.apps.operation != "status" {
-                self.apps.record(if update.error { "result=failed" } else { "result=ok" });
+                self.apps.record(if update.error {
+                    "result=failed"
+                } else {
+                    "result=ok"
+                });
                 if self.profile.check_storage().is_ok() {
                     let path = self.profile.dir().join("installer.log");
                     let _ = crate::vault::write_private(&path, self.apps.log.join("\n").as_bytes());
@@ -142,80 +182,84 @@ impl App {
             self.apps.downloaded = None;
             self.apps.total = None;
         }
-        if let Some(value) = update.desktop { self.apps.desktop = value; }
-        if let Some(value) = update.cli { self.apps.cli = value; }
-        if let Some(value) = update.native { self.apps.native = value; }
+        if let Some(value) = update.desktop {
+            self.apps.desktop = value;
+        }
+        if let Some(value) = update.cli {
+            self.apps.cli = value;
+        }
         self.apps.error = update.error;
         self.apps.message = update.message;
         self.apps_status();
     }
 }
 
-fn interpreter() -> Option<Command> {
-    #[cfg(windows)]
-    {
-        crate::windows_setup::python_command().map(|mut cmd| {
-            if let Some(podman) = crate::windows_setup::podman()
-                && let Some(dir) = podman.parent()
-            {
-                let old = std::env::var_os("PATH").unwrap_or_default();
-                let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&old));
-                if let Ok(path) = std::env::join_paths(dirs) {
-                    cmd.env("PATH", path);
-                }
-            }
-            cmd
-        })
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("/usr/bin/python3");
-        cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-        Some(cmd)
-    }
-    #[cfg(target_os = "linux")]
-    Some(Command::new("python3"))
-}
-
-fn run(profile: &Profile, task: &str, project: Option<&std::path::Path>, send: &impl Fn(Update)) -> Result<(), String> {
-    if !crate::desktop_tunnel::unchanged(profile) {
-        return Err("Настройки профиля изменились. Откройте профиль заново.".into());
-    }
-    let exe = std::env::current_exe().map_err(|_| "Не найден minibrowser.")?;
-    let root = crate::apps_assets::extract()?;
-    let data = root.parent().ok_or("Не найден каталог данных.")?;
-    let mut cmd = interpreter().ok_or("Откройте «Настройка Windows» и установите Python с командой py -3.")?;
-    cmd.current_dir(&root)
-        .args(["-IB", "desktop/browser_apps.py", task, &profile.name, &profile.store_id])
-        .env_remove(crate::ENV_IDENTITY)
-        .env_remove("TZ")
-        .env("MINIBROWSER_BIN", exe)
-        .env("MINIBROWSER_EXPECT_STORE_ID", &profile.store_id)
-        .env("MINIBROWSER_CLI_DATA", data.join("cli"))
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    if std::env::var_os("MINIBROWSER_HOME").is_some() {
-        cmd.env("MINIBROWSER_HOME", data);
-    }
-    cmd.env_remove("MINIBROWSER_PROJECT");
-    if let Some(dir) = project {
-        cmd.env("MINIBROWSER_PROJECT", dir);
-    }
-    let mut child = cmd.spawn().map_err(|_| "Нужен Python 3.9 или новее. В Windows проверьте команду py -3.")?;
-    let reader = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let mut finished = false;
-    for line in reader.lines().map_while(Result::ok) {
-        if !finished && let Ok(update) = serde_json::from_str::<Update>(&line) {
-            finished = update.done;
-            send(update);
+fn category(text: &str) -> &'static str {
+    let lower = text.to_lowercase();
+    for (pattern, code) in [
+        ("индекс", "index"),
+        ("подпис", "signature"),
+        ("sha-256", "sha256"),
+        ("пакеты debian", "apt-packages"),
+        ("debian", "debian"),
+        ("сборк", "build"),
+        ("podman", "podman"),
+        ("изол", "isolation"),
+        ("https", "https"),
+        ("скачив", "download"),
+        ("ssh", "ssh"),
+        ("claude code", "cli"),
+        ("desktop", "desktop"),
+        ("файл", "files"),
+        ("место", "disk"),
+    ] {
+        if lower.contains(pattern) {
+            return code;
         }
     }
-    // A portable Desktop process hosts the local viewer after reporting success.
-    let _ = child.wait();
-    if finished {
-        Ok(())
-    } else {
-        Err("Служба приложений завершилась без ответа. Проверьте Python 3.9+ и Podman.".into())
+    "runtime"
+}
+
+fn run(
+    profile: Profile,
+    task: &str,
+    project: Option<&std::path::Path>,
+    report: Reporter,
+) -> Result<Update, String> {
+    if !crate::desktop_tunnel::unchanged(&profile) {
+        return Err("Настройки SSH изменились. Откройте профиль заново.".into());
     }
+    let mut out = Update {
+        done: true,
+        ..Default::default()
+    };
+    if task == "open-desktop" {
+        apps::open_window(&profile)?;
+        out.message = "Открываю Claude Desktop — Окно…".into();
+    } else if matches!(task, "open-cli" | "open-project") {
+        mac_cli::terminal(&profile, project)?;
+        out.message = "Открываю Claude Code — Терминал…".into();
+    } else {
+        let ctx = Arc::new(Context::new(profile, task != "status", report)?);
+        match task {
+            "status" => {
+                out.desktop = Some(mac_desktop::installed(&ctx, &apps::resources()?)?);
+                out.cli = Some(mac_cli::installed(&ctx)?);
+            }
+            "install-cli" => {
+                mac_cli::install(ctx)?;
+                out.cli = Some(true);
+                out.message = "Claude Code — Терминал готов к запуску.".into();
+            }
+            "install-desktop" => {
+                apps::install_desktop(&ctx)?;
+                out.desktop = Some(true);
+                out.message = "Claude Desktop — Окно установлено в папку приложений пользователя.".into();
+            }
+            _ => return Err("Неизвестная команда.".into()),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

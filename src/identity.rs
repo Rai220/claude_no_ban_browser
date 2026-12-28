@@ -74,7 +74,6 @@ impl Identity {
 
     /// Аргументы NSUserDefaults для процесса: WebKit берёт из них
     /// navigator.language и заголовок Accept-Language.
-    #[cfg(any(test, target_os = "macos"))]
     pub fn apple_args(&self) -> Vec<String> {
         let langs = self
             .languages

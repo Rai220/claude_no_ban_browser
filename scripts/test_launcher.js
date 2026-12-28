@@ -12,7 +12,7 @@ const existing = {name: "Old", country: "US", proxy: {
   kind: "ssh", host: "example.test", user: "demo", port: 22, vault_keys: ["saved"],
 }};
 
-function test(isMac) {
+function test() {
   const sent = [], timers = new Set();
   const flush = () => { for (const fn of [...timers]) if (timers.delete(fn)) fn(); };
   class Node {
@@ -49,7 +49,7 @@ function test(isMac) {
     setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); },
   });
   ctx.window = ctx;
-  vm.runInContext(script.replace("window.isMac = true", "window.isMac = " + isMac), ctx);
+  vm.runInContext(script, ctx);
   const {ui, openForm} = ctx;
   ui.setPresets([{name: "US", identity: {country: "US"}}]);
   const {fKeyText, fKey, fHost, fKind, fChooseKey, fKeyFile, fKeyPaste, fSave, fCancel, fCheck} = nodes;
@@ -79,7 +79,7 @@ function test(isMac) {
 
   // A native file chooser returns a full Unicode path, or null on cancellation.
   edit();
-  const file = isMac ? "/Users/test/.ssh/мои ключи/id" : "C:\\Users\\Тест\\Мои ключи\\id";
+  const file = "/Users/test/.ssh/мои ключи/id";
   assert.equal(sent.at(-1).cmd, "keySource");
   ui.keySource(sent.at(-1).token, file);
   assert.equal(fKey.value, file);
@@ -217,38 +217,14 @@ function test(isMac) {
   const commands = nodes.serverCommands.value;
   assert.ok(commands.includes(setup.trimEnd()) && !commands.includes(file));
   assert.ok(!commands.includes("PRIVATE KEY") && !commands.includes(marker));
-  if (process.platform !== "win32") {
-    require("node:child_process").execFileSync("bash", ["-n"], {input:commands});
-  }
+  require("node:child_process").execFileSync("bash", ["-n"], {input:commands});
   nodes.guideApply.click();
   assert.equal(fKey.value, file);
   assert.equal(nodes.fUser.value, "mb-tunnel");
   assert.equal(nodes.fPort.value, "22");
   assert.equal(nodes.fKind.value, "ssh");
   fCancel.click();
-
-  if (!isMac) {
-    const current = ["ssh", "winget", "python", "wsl", "podman", "machine", "gpg", "git", "pwsh"]
-      .map(id => ({id, ready:id==="winget"}));
-    ui.windowsTools(false);
-    action(nodes.windowsHelp, "checkWindows");
-    ui.windowsStatus(current, null);
-    assert.equal(nodes.windowsList.children.length, 9);
-    const beforePrompt = sent.length;
-    ctx.windowsConfirm("python");
-    assert.ok(nodes.windowsPrompt.textContent.includes("WinGet"));
-    nodes.windowsCancel.click();
-    nodes.windowsAccept.click();
-    assert.equal(sent.length,beforePrompt);
-    ctx.windowsConfirm("wsl");
-    assert.deepEqual(action(nodes.windowsAccept, "installWindows"),
-      {cmd:"installWindows",component:"wsl",confirmedDirect:true});
-    ui.windowsStatus(current,"Cancelled");
-    assert.equal(nodes.windowsMessage.textContent,"Cancelled");
-    nodes.windowsClose.click();
-  }
 }
 
-test(true);
-test(false);
+test();
 console.log("PASS: SSH key selection, paste, IPC isolation and cancellation");

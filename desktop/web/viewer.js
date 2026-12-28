@@ -35,7 +35,7 @@ function connect() {
     rfb.addEventListener('disconnect', () => {
         state.textContent = 'Восстанавливаю локальное окно…';
         if (++retries < 6) setTimeout(connect, 1200);
-        else state.textContent = 'Окно недоступно. Перезапустите Claude US.';
+        else state.textContent = 'Окно недоступно. Перезапустите Claude Desktop — Окно.';
     });
     rfb.addEventListener('clipboard', (e) => {
         if (Date.now() < copyUntil) {

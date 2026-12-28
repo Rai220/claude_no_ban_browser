@@ -2,17 +2,17 @@
 //! В .app-бандле иконку берёт Finder/Dock из AppIcon.icns (см. scripts/bundle.sh);
 //! при запуске «голого» бинарника ставим её сами.
 
-#[cfg(target_os = "macos")]
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// Вызывать в главном потоке после создания цикла событий.
-#[cfg(target_os = "macos")]
 pub fn set_app_icon() {
     use objc2::{AllocAnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::NSData;
 
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let data = NSData::with_bytes(ICON_PNG);
     if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
         let app = NSApplication::sharedApplication(mtm);
@@ -21,11 +21,12 @@ pub fn set_app_icon() {
 }
 
 /// Сделать этот процесс активным (вызывается окном профиля по запросу лаунчера).
-#[cfg(target_os = "macos")]
 pub fn activate_self() {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSApplication;
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let app = NSApplication::sharedApplication(mtm);
     app.unhide(None);
     app.activate();
@@ -33,11 +34,12 @@ pub fn activate_self() {
 
 /// Лаунчер (активное приложение) уступает активацию процессу `pid` и активирует его:
 /// с macOS 14 активация «кооперативная», без уступки система может её проигнорировать.
-#[cfg(target_os = "macos")]
 pub fn yield_and_activate(pid: i32) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication};
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let Some(target) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
         return;
     };
@@ -46,18 +48,11 @@ pub fn yield_and_activate(pid: i32) {
     target.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn activate_self() {}
-
-#[cfg(not(target_os = "macos"))]
-pub fn yield_and_activate(_pid: i32) {}
-
 /// Конфигурация WKWebView, у которой всё хранилище сайтов (cookies, localStorage,
 /// IndexedDB, кэш, service workers, HSTS…) лежит в `dir`, а не в ~/Library/WebKit.
 ///
 /// Публичного API для этого в WebKit нет: используется `_WKWebsiteDataStoreConfiguration
 /// initWithDirectory:` (на нём построен и публичный `dataStoreForIdentifier:`).
-#[cfg(target_os = "macos")]
 pub fn custom_store_supported() -> bool {
     use objc2::runtime::AnyClass;
     use objc2::{ClassType, sel};
@@ -68,8 +63,9 @@ pub fn custom_store_supported() -> bool {
             .is_some()
 }
 
-#[cfg(target_os = "macos")]
-pub fn profile_store(profile: &crate::profile::Profile) -> Result<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>, String> {
+pub fn profile_store(
+    profile: &crate::profile::Profile,
+) -> Result<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>, String> {
     use objc2::MainThreadMarker;
     use objc2_foundation::NSUUID;
     use objc2_web_kit::WKWebsiteDataStore;
@@ -92,7 +88,6 @@ pub fn profile_store(profile: &crate::profile::Profile) -> Result<objc2::rc::Ret
     Ok(store)
 }
 
-#[cfg(target_os = "macos")]
 fn web_store_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>> {
     use objc2::rc::{Allocated, Retained};
     use objc2::runtime::{AnyClass, AnyObject};
@@ -118,7 +113,5 @@ fn web_store_in(dir: &std::path::Path) -> Option<objc2::rc::Retained<objc2_web_k
     }
 }
 
-#[cfg(target_os = "macos")]
 mod popup;
-#[cfg(target_os = "macos")]
 pub use popup::PopupDelegate;

@@ -1,5 +1,15 @@
 # История изменений
 
+## v1.0.0
+
+**[Скачать для macOS 14+ · Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.0/minibrowser-1.0.0-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.0.0/minibrowser-1.0.0-macos-universal.zip.sha256)
+
+- В панели «Приложения» выберите **Claude Code — Терминал** для командной строки или **Claude Desktop — Окно** для графического клиента.
+- Установку, обновления, запуск и графическую оболочку на Mac теперь выполняет Rust. Бинарники Claude загружаются отдельно через выбранный SSH-профиль. В архиве их нет.
+- Для обоих клиентов нужен Podman с локальной машиной в режиме rootless. Для проверки подписи Desktop нужен GnuPG. Контейнеры по-прежнему работают под Linux.
+- Сохраняются существующие профили и тома Podman. При обновлении откройте графический клиент из minibrowser и закрепите новое окно в Dock. Старый ярлык Claude US автоматически не меняется.
+- Начиная с этой версии выпускается только сборка для macOS. Старые релизы по-прежнему доступны на GitHub.
+
 ## v0.6.0
 
 **[Скачать ZIP для Windows x64](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.6.0/minibrowser-0.6.0-windows-x86_64.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v0.6.0/minibrowser-0.6.0-windows-x86_64.zip.sha256)

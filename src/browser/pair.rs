@@ -1,4 +1,4 @@
-//! Локальное сопряжение с Claude US. Запросы не попадают в аргументы процесса,
+//! Локальное сопряжение с Claude Desktop. Запросы не попадают в аргументы процесса,
 //! .activate или журнал. Ответ возвращается по тому же соединению.
 use super::{App, NetState, Profile, Tab, UserEvent};
 use serde::Deserialize;
@@ -26,7 +26,7 @@ struct Open {
     url: String,
 }
 
-pub(super) fn directory() -> Option<PathBuf> {
+pub(crate) fn directory() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("MINIBROWSER_HOME") {
         return Some(PathBuf::from(home).join("desktop"));
     }
@@ -70,7 +70,7 @@ pub(super) fn paired(profile: &Profile) -> bool {
 
 // В sockaddr_un на macOS помещается до 103 байт пути и завершающий ноль.
 // Оба варианта содержат полный UUID. Короткий путь нужен для длинного HOME.
-pub(super) fn socket_directory(dir: &Path, profile: &Profile) -> Option<PathBuf> {
+pub(crate) fn socket_directory(dir: &Path, profile: &Profile) -> Option<PathBuf> {
     let key = uuid::Uuid::from_bytes(profile.store_identifier().ok()?).simple();
     let folder = dir.join(format!("p-{key}"));
     if folder.join("s").as_os_str().len() <= 103 {
@@ -81,23 +81,7 @@ pub(super) fn socket_directory(dir: &Path, profile: &Profile) -> Option<PathBuf>
 }
 
 pub(super) fn launch(profile: &Profile) -> bool {
-    if !paired(profile) {
-        return false;
-    }
-    let Some(home) = dirs::home_dir() else {
-        return false;
-    };
-    let path = home.join("Applications/Claude US.app");
-    path.join("Contents/MacOS/ClaudeUS").is_file()
-        && std::process::Command::new("/usr/bin/open")
-            .arg("-n")
-            .arg(path)
-            .arg("--args")
-            .arg("--profile")
-            .arg(&profile.name)
-            .arg(&profile.store_id)
-            .status()
-            .is_ok_and(|s| s.success())
+    paired(profile) && crate::apps::open_window(profile).is_ok()
 }
 
 // Фиксированный authority также исключает userinfo, нестандартные порты,
@@ -121,13 +105,13 @@ fn https(s: &str, host: &str) -> Option<Url> {
     (u.host_str() == Some(host)).then_some(u)
 }
 
-fn allowed(s: &str) -> bool {
+pub(crate) fn allowed(s: &str) -> bool {
     s == "https://claude.ai/login"
         || https(s, "claude.com").is_some_and(|u| u.path() == "/cai/login/app-google-auth")
         || https(s, "claude.ai").is_some_and(|u| u.path() == "/login/app-google-auth")
 }
 
-pub(super) fn callback(s: &str) -> bool {
+pub(crate) fn callback(s: &str) -> bool {
     s.len() < LIMIT - 64
         && s.is_ascii()
         && !s.contains('#')
@@ -139,7 +123,7 @@ pub(super) fn callback(s: &str) -> bool {
         && Url::parse(s).is_ok()
 }
 
-fn same_user(stream: &UnixStream) -> bool {
+pub(crate) fn same_user(stream: &UnixStream) -> bool {
     let (mut peer, mut group) = (0, 0);
     // SAFETY: сокет открыт, оба указателя действительны до возврата getpeereid.
     unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer, &mut group) == 0 && peer == uid() }

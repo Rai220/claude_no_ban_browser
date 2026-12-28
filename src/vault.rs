@@ -68,23 +68,14 @@ fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(b)
 }
 
-/// Создаёт файл с правами 0600 (на Unix) и записывает в него данные атомарно.
+/// Создаёт файл с правами 0600 и записывает в него данные атомарно.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp{}", uuid::Uuid::new_v4().simple()));
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::{READ_CONTROL, WRITE_DAC}};
-        o.access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC).share_mode(0);
-    }
     let mut f = o.open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let result = (|| {
-        #[cfg(windows)]
-        crate::win::restrict_to_owner(&f)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -303,17 +294,8 @@ impl PastedKey {
     }
 }
 
-#[cfg(not(windows))]
 pub(crate) fn keygen() -> Command {
     Command::new("/usr/bin/ssh-keygen")
-}
-
-#[cfg(windows)]
-pub(crate) fn keygen() -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(crate::win::ssh_path().with_file_name("ssh-keygen.exe"));
-    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    cmd
 }
 
 /// Возвращается только путь для формы. Для старых профилей он есть в source.
@@ -352,13 +334,7 @@ impl KeyFiles {
         if !proxy.vault_keys.is_empty() {
             return Self::write_from(read()?, &proxy.vault_keys, dir, prefix);
         }
-        // У исходного файла Windows может быть любой ACL. OpenSSH получает
-        // приватную копию, даже при проверке до импорта или с --ssh-key.
-        let mut files = KeyFiles(Vec::new());
-        if cfg!(windows) && let Some(path) = &proxy.key {
-            files.stage(dir, prefix, &read_key_file(Path::new(path))?)?;
-        }
-        Ok(files)
+        Ok(KeyFiles(Vec::new()))
     }
 
     fn stage(&mut self, dir: &Path, prefix: &str, key: &str) -> Result<(), String> {
@@ -396,6 +372,7 @@ impl Drop for KeyFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mb-vault-{name}-{}", std::process::id()));
@@ -419,11 +396,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&raw).contains("s3cr3t"), "пароль не должен лежать открыто");
         let back = read_in(&d).unwrap();
         assert_eq!(back.passwords["usa"]["https://example.com"][0].password, "s3cr3t-pass");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(key_path(&d)).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(fs::metadata(key_path(&d)).unwrap().permissions().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(d);
     }
 
@@ -473,9 +446,9 @@ mod tests {
         }
         assert!(created.unwrap().success());
         let original = fs::read_to_string(&key).unwrap();
-        let win = format!(" \r\n{}\t ", original.trim_end().replace('\n', "\r\n"));
+        let crlf = format!(" \r\n{}\t ", original.trim_end().replace('\n', "\r\n"));
         let vault = d.join("vault");
-        let pasted = PastedKey::parse_in(&win, &vault).unwrap();
+        let pasted = PastedKey::parse_in(&crlf, &vault).unwrap();
         assert!(PastedKey::parse_in(&format!("{original}{original}"), &vault).is_err());
         assert!(PastedKey::parse_in(&fs::read_to_string(key.with_extension("pub")).unwrap(), &vault).is_err());
 
@@ -484,11 +457,7 @@ mod tests {
         let path = a.0[0].clone();
         assert_ne!(path, b.0[0]);
         assert!(fs::read_to_string(&path).unwrap() == original);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         drop(a);
         assert!(!path.exists() && b.0[0].exists());
         drop(b);
@@ -539,11 +508,7 @@ mod tests {
 
         let files = KeyFiles::write_from(read_in(&vd).unwrap(), &[name], &d, "tun").unwrap();
         let tmp_key = files.0[0].clone();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&tmp_key).unwrap().permissions().mode() & 0o777, 0o600);
-        }
+        assert_eq!(fs::metadata(&tmp_key).unwrap().permissions().mode() & 0o777, 0o600);
         let out = std::process::Command::new("ssh-keygen").arg("-y").arg("-f").arg(&tmp_key).output().unwrap();
         let pubkey = fs::read_to_string(key.with_extension("pub")).unwrap();
         let derived = String::from_utf8_lossy(&out.stdout);
@@ -556,32 +521,4 @@ mod tests {
         );
         let _ = fs::remove_dir_all(d);
     }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn windows_ssh_accepts_private_copy_of_readable_key_without_changing_source_acl() {
-    use crate::profile::{base_dir, tests::Home};
-    let _home = Home::new();
-    let dir = base_dir();
-    fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("sample key");
-    assert!(keygen().args(["-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f"])
-            .arg(&src).status().unwrap().success());
-    // Grant read access only to a disposable, unregistered fixture.
-    assert!(Command::new("icacls").arg(&src).args(["/grant", "*S-1-1-0:R"])
-            .output().unwrap().status.success());
-    let acl = || Command::new("icacls").arg(&src).output().unwrap().stdout;
-    let before = acl();
-    let mut proxy = crate::proxy::ProxySettings::parse("ssh://user@example.test").unwrap();
-    proxy.key = Some(src.to_str().unwrap().to_string());
-    proxy.require().unwrap();
-    let staged = KeyFiles::for_ssh(&proxy, &dir, "probe").unwrap();
-    let key = staged.0[0].clone();
-    assert_ne!(src, key);
-    assert!(fs::read(&key).unwrap() == fs::read(&src).unwrap());
-    assert!(keygen().args(["-y", "-f"]).arg(&key).stdin(Stdio::null())
-            .output().unwrap().status.success());
-    drop(staged);
-    assert!(!key.exists() && acl() == before);
 }

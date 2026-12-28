@@ -5,7 +5,6 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 #[derive(serde::Serialize)]
@@ -19,32 +18,8 @@ const PUB: &str = "id_ed25519.pub";
 const ACCESS: &str = "Проверьте права доступа к каталогу ~/.ssh.";
 const INVALID: &str = "OpenSSH не подтвердил новую пару ключей Ed25519.";
 
-#[cfg(windows)]
-fn protect(path: &Path) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, READ_CONTROL, WRITE_DAC,
-    };
-
-    let handle = fs::OpenOptions::new()
-        .access_mode(READ_CONTROL | WRITE_DAC)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    crate::win::restrict_to_owner(&handle)
-}
-
 fn new_directory(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    DirBuilder::new().mode(0o700).create(path)?;
-    #[cfg(windows)]
-    {
-        DirBuilder::new().create(path)?;
-        if let Err(e) = protect(path) {
-            let _ = fs::remove_dir(path);
-            return Err(e);
-        }
-    }
-    Ok(())
+    DirBuilder::new().mode(0o700).create(path)
 }
 
 fn check_path(path: &Path, directory: bool) -> Result<(), String> {
@@ -52,18 +27,11 @@ fn check_path(path: &Path, directory: bool) -> Result<(), String> {
     if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
         return Err(ACCESS.into());
     }
-    #[cfg(unix)]
+    // SAFETY: geteuid не принимает аргументов.
+    if meta.uid() != unsafe { libc::geteuid() }
+        || (directory && meta.mode() & 0o022 != 0)
+        || (!directory && meta.nlink() != 1)
     {
-        // SAFETY: geteuid не принимает аргументов.
-        if meta.uid() != unsafe { libc::geteuid() }
-            || (directory && meta.mode() & 0o022 != 0)
-            || (!directory && meta.nlink() != 1)
-        {
-            return Err(ACCESS.into());
-        }
-    }
-    #[cfg(windows)]
-    if crate::win::is_linked(path, &meta).map_err(|_| ACCESS)? {
         return Err(ACCESS.into());
     }
     Ok(())
@@ -108,10 +76,7 @@ fn generate_pair(dir: &Path) -> Result<Generated, String> {
     }
     for file in [dir.join(KEY), dir.join(PUB)] {
         check_path(&file, false)?;
-        #[cfg(unix)]
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).map_err(|_| ACCESS)?;
-        #[cfg(windows)]
-        protect(&file).map_err(|_| ACCESS)?;
     }
     let text = fs::read_to_string(dir.join(PUB)).map_err(|_| INVALID)?;
     let derived = command(dir).args(["-y", "-P", "", "-f", KEY]).output().map_err(|_| INVALID)?;
@@ -192,12 +157,9 @@ mod tests {
         assert_eq!(json.as_object().unwrap().len(), 2);
         assert_eq!(json["path"], first.path);
         assert_eq!(json["public_key"], first.public_key);
-        #[cfg(unix)]
-        {
-            assert_eq!(ssh.metadata().unwrap().mode() & 0o777, 0o700);
-            assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
-            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
-        }
+        assert_eq!(ssh.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
         fs::write(ssh.join(KEY), b"untouched").unwrap();
         let second = generate_in(&home.0).unwrap();
         assert_ne!(second.path, first.path);
@@ -233,7 +195,6 @@ mod tests {
         assert_eq!(checked_public(&line, b"different").unwrap_err(), INVALID);
     }
 
-    #[cfg(unix)]
     #[test]
     fn rejects_linked_ssh_directory() {
         let home = Home::new();
