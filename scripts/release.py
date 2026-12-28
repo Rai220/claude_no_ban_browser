@@ -81,7 +81,7 @@ def checksum(path):
 
 
 APP = 'minibrowser.app'
-HELPER = 'Contents/Helpers/Claude Desktop — Окно.app'
+HELPER = 'Contents/Helpers/Claude Desktop.app'
 BUNDLES = (('', 'minibrowser'), (HELPER, 'ClaudeUS'))
 
 
@@ -94,9 +94,12 @@ def check_app(app, current):
         with (bundle / 'Contents/Info.plist').open('rb') as f:
             info = plistlib.load(f)
         require(info.get('CFBundleExecutable') == executable, f'Wrong CFBundleExecutable: {bundle.name}')
-        if not relative:
-            require(info.get('CFBundleShortVersionString') == info.get('CFBundleVersion') == current,
-                    'Wrong macOS version')
+        require(info.get('CFBundleShortVersionString') == info.get('CFBundleVersion') == current,
+                f'Wrong macOS version: {bundle.name}')
+        if relative:
+            require(bool(info.get('NSMicrophoneUsageDescription')), 'Desktop microphone prompt is missing')
+        else:
+            require('NSMicrophoneUsageDescription' not in info, 'Microphone permission belongs to Desktop')
         for arch in ('arm64', 'x86_64'):
             run('lipo', binary, '-verify_arch', arch)
         run('codesign', '--verify', '--all-architectures', '--deep', '--strict', bundle)

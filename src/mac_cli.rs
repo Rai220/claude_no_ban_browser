@@ -1,7 +1,7 @@
 //! Claude Code lives only in the Linux guest. The host owns the SSH lease,
 //! validates the pinned image, and forwards terminal file descriptors.
 use crate::apps::{self, Context, Result};
-use crate::guest::{Guest, Mount, is_id};
+use crate::guest::{Client, Guest, Mount, is_id};
 use crate::profile::{self, Profile};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -302,7 +302,7 @@ fn start(ctx: Arc<Context>, image: &str, mode: &Action, project: Option<&(String
     } else {
         name
     };
-    Guest::start(ctx, image, &name, true, &mounts, &[])
+    Guest::start(ctx, image, &name, Client::Cli, &mounts, &[])
 }
 
 fn metadata(guest: &Guest, what: &str) -> Result<Option<String>> {

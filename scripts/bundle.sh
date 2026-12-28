@@ -17,7 +17,7 @@ BIN=target/release/minibrowser
 test -f "$BIN" && test -x "$BIN" || { echo "Нужен готовый бинарник $BIN" >&2; exit 1; }
 APP="$PWD/target/release/minibrowser.app"
 DEST=/Applications/minibrowser.app
-HELPER='Contents/Helpers/Claude Desktop — Окно.app'
+HELPER='Contents/Helpers/Claude Desktop.app'
 
 verify() {
   /usr/bin/codesign --verify --all-architectures --deep --strict "$1/$HELPER"

@@ -14,6 +14,7 @@
 !Containerfile.package
 !guest/browser
 !guest/openbox.xml
+!guest/desktop.pa
 !guest/managed-settings.json
 !guest/chromium.json
 !guest/paired-browser.desktop

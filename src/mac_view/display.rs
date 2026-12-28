@@ -108,7 +108,7 @@ pub(super) struct Display {
 }
 
 impl Display {
-    pub fn new(window: &Window, events: Events, address: &str) -> Result<Self, String> {
+    pub fn new(window: &Window, events: Events, address: &str, scale: u8) -> Result<Self, String> {
         let port = endpoint(address).ok_or("Недопустимый локальный адрес Claude Desktop.")?;
         let mtm = MainThreadMarker::new().ok_or(DENIED)?;
         let target = address.to_owned();
@@ -117,6 +117,7 @@ impl Display {
         let stopped = events.clone();
         let web = WebViewBuilder::new()
             .with_bounds(bounds(window))
+            .with_initialization_script(format!("window.desktopScale = {scale}"))
             .with_visible(false)
             .with_incognito(true)
             .with_allow_link_preview(false)
@@ -192,26 +193,32 @@ impl Display {
         Ok(())
     }
 
-    pub fn shortcut(&self, key: &str) {
+    pub fn shortcut(&self, key: &str) -> Result<Option<Vec<u8>>, &'static str> {
         if !self.ready || self.web.url().ok().as_ref() != Some(&self.address) {
-            return;
+            return Ok(None);
         }
         match key {
             "c" | "x" => self.requested.set(Some(Instant::now())),
             "v" => {
-                // SAFETY: NSMenu action on the main thread. Never read clipboard automatically.
-                let text = unsafe { NSPasteboard::generalPasteboard().stringForType(NSPasteboardTypeString) };
+                self.requested.set(None);
+                // Native menu action only. noVNC's clipboard carries text, never images.
+                let board = NSPasteboard::generalPasteboard();
+                if let Some(bytes) = super::paste::image(&board)? {
+                    return Ok(Some(bytes));
+                }
+                let text = unsafe { board.stringForType(NSPasteboardTypeString) };
                 if let Some(text) = text.map(|s| s.to_string()).filter(|s| s.len() <= LIMIT) {
                     let _ = self
                         .web
                         .evaluate_script(&format!("window.hostKey('v',{})", crate::js(text)));
                 }
-                return;
+                return Ok(None);
             }
             "z" | "y" | "a" | "f" | "r" | "l" | "t" => {}
-            _ => return,
+            _ => return Ok(None),
         }
         let _ = self.web.evaluate_script(&format!("window.hostKey('{key}')"));
+        Ok(None)
     }
 }
 

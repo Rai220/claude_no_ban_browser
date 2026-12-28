@@ -18,7 +18,7 @@ pub type Reporter = Arc<dyn Fn(&str, Option<u64>, Option<u64>) + Send + Sync>;
 const CMD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const VM: &str = "podman-machine-default";
 const OFFLINE: &str = "Нет подтверждённого SSH-соединения. Прямой выход заблокирован.";
-pub const WINDOW: &str = "Claude Desktop — Окно";
+pub const WINDOW: &str = "Claude Desktop";
 
 pub fn desktop_dir() -> Result<PathBuf> {
     let path = crate::browser::pair::directory().ok_or("Не найдена папка данных Desktop.")?;
@@ -594,6 +594,10 @@ pub fn open_window(p: &Profile) -> Result<()> {
     if !desktop_tunnel::unchanged(p) {
         return Err("SSH-профиль изменился.".into());
     }
+    open_desktop_bundle(&app, &["--profile", &p.name, &p.store_id])
+}
+
+fn open_desktop_bundle(app: &Path, args: &[&str]) -> Result<()> {
     let mut open = Command::new("/usr/bin/open");
     if let Some(home) = std::env::var_os("MINIBROWSER_HOME") {
         let mut entry = std::ffi::OsString::from("MINIBROWSER_HOME=");
@@ -603,7 +607,8 @@ pub fn open_window(p: &Profile) -> Result<()> {
     let result = open
         .arg("-n")
         .arg(app)
-        .args(["--args", "--profile", &p.name, &p.store_id])
+        .arg("--args")
+        .args(args)
         .output()
         .map_err(|_| "Не удалось открыть Desktop.")?;
     result
@@ -621,7 +626,16 @@ pub fn install_desktop(ctx: &Context) -> Result<()> {
 pub fn handle(args: &[String]) -> Option<Result<i32>> {
     match args.first().map(String::as_str) {
         Some("--cli") => Some(crate::mac_cli::main(&args[1..])),
+        Some("--desktop-mic-check") if args.len() == 1 => Some(crate::mac_view::mic_check().map(|_| 0)),
         Some("--desktop-backend") => Some(crate::mac_session::run(&args[1..]).map(|_| 0)),
+        // The microphone usage description and grant belong to Claude Desktop only.
+        Some("--desktop-window")
+            if std::env::current_exe().is_ok_and(|exe| exe.ends_with("Contents/MacOS/minibrowser")) =>
+        {
+            Some(window_bundle().and_then(|app| {
+                open_desktop_bundle(&app, &args.iter().map(String::as_str).collect::<Vec<_>>()).map(|_| 0)
+            }))
+        }
         Some("--desktop-window") => Some(crate::mac_view::run(&args[1..]).map(|_| 0)),
         Some("--desktop-install" | "--desktop-check-update") => Some((|| {
             if args.len() != 2 {

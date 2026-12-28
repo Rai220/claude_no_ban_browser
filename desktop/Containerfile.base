@@ -5,5 +5,5 @@ RUN apt-get install -y --no-install-recommends \
     tigervnc-standalone-server novnc openbox wmctrl fonts-noto-core fonts-noto-color-emoji fonts-liberation \
     libgtk-3-0t64 libnotify4 libnss3 xdg-utils libatspi2.0-0t64 libdrm2 libgbm1 libxcb-dri3-0 libsecret-1-0 \
     libglib2.0-bin libxtst6 libuuid1 libpipewire-0.3-0t64 xdg-desktop-portal xdg-desktop-portal-gtk \
-    libasound2t64 gnome-keyring chromium chromium-sandbox xdg-user-dirs && \
+    libasound2t64 pulseaudio pulseaudio-utils gnome-keyring chromium chromium-sandbox xdg-user-dirs && \
     rm -rf /var/lib/apt/lists/* && useradd --uid 1000 -m -s /bin/bash claude

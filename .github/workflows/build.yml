@@ -35,6 +35,7 @@ jobs:
         run: |
           node scripts/test_launcher.js
           node scripts/test_apps.js
+          node scripts/test_viewer.js
           node scripts/test_geolocation.js
           swift scripts/test_geolocation.swift
           python3 -IB server/test_server.py

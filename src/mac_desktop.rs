@@ -364,6 +364,8 @@ const GUEST_FILES: &[(&str, &str)] = &[
     ),
     ("handoff.py", include_str!("../desktop/guest/handoff.py")),
     ("check.py", include_str!("../desktop/guest/check.py")),
+    ("audio.sh", include_str!("../desktop/guest/audio.sh")),
+    ("desktop.pa", include_str!("../desktop/guest/desktop.pa")),
     ("desktop.sh", include_str!("../desktop/guest/desktop.sh")),
     ("openbox.xml", include_str!("../desktop/guest/openbox.xml")),
     ("bridge.py", include_str!("../desktop/guest/bridge.py")),
@@ -492,7 +494,7 @@ fn base_output(ctx: &Context, args: &[&str], limit: u64) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-fn build(ctx: &Context, stage: &Path, release: &Release) -> Result<PathBuf> {
+fn build(ctx: &Context, stage: &Path, release: &Release, upgrade: Option<&Path>) -> Result<PathBuf> {
     let (pkg, session, root) = (stage.join("pkg"), stage.join("session"), stage.join("app"));
     let viewer = root.join("viewer");
     for d in [&pkg, &session, &root, &viewer] {
@@ -500,16 +502,25 @@ fn build(ctx: &Context, stage: &Path, release: &Release) -> Result<PathBuf> {
     }
     contexts(&pkg, &session, release)?;
     release.check_expiry()?;
-    let label = format!("Claude Desktop {}", release.version);
-    download(ctx, REPOSITORY, &release.deb, &pkg.join("claude.deb"), &label)?;
-    ctx.check()?;
-    crate::mac_build::ensure(ctx, BASE, include_str!("../desktop/Containerfile.base"))?;
+    if let Some(current) = upgrade {
+        ctx.status("Добавляю звуковые устройства к установленному клиенту…");
+        let image = fs::read_to_string(current.join("image-id")).map_err(io_error)?;
+        let layer = crate::mac_build::audio_layer(ctx, image.trim())?;
+        let recipe = include_str!("../desktop/Containerfile");
+        let rest = recipe.split_once('\n').ok_or(BAD_INSTALL)?.1;
+        fs::write(session.join("Containerfile"), format!("FROM {layer}\n{rest}")).map_err(io_error)?;
+    } else {
+        let label = format!("Claude Desktop {}", release.version);
+        download(ctx, REPOSITORY, &release.deb, &pkg.join("claude.deb"), &label)?;
+        ctx.check()?;
+        crate::mac_build::ensure(ctx, BASE, include_str!("../desktop/Containerfile.base"))?;
+        release.check_expiry()?;
+        ctx.build(&pkg, &format!("localhost/claude-us-package:{}", release.version))?;
+    }
     ctx.status("Сборка образа Claude Desktop…");
     ctx.check()?;
     release.check_expiry()?;
     let desktop = format!("localhost/claude-us-desktop:{}", release.version);
-    ctx.build(&pkg, &format!("localhost/claude-us-package:{}", release.version))?;
-    ctx.check()?;
     ctx.build(&session, &desktop)?;
     let info = ctx
         .podman()?
@@ -523,6 +534,7 @@ fn build(ctx: &Context, stage: &Path, release: &Release) -> Result<PathBuf> {
         return Err("Не удалось проверить ID образа Claude Desktop.".into());
     }
     write_text(&root, "image-id", &format!("{digest}\n"))?;
+    write_text(&root, "audio-v1", "1\n")?;
     let tar = base_output(
         ctx,
         &["tar", "-C", "/usr/share/novnc", "-cf", "-", "core", "vendor"],
@@ -700,18 +712,24 @@ pub fn install(ctx: &Context, resources: &Path) -> Result<()> {
     let _lock = lock_releases(&folder)?;
     let state = select(&folder, resources, |root| available(ctx, root))?;
     let release = fetch_latest(ctx, state.minimum)?;
-    if let Some((_, current)) = &state.current
+    let mut upgrade = None;
+    if let Some((root, current)) = &state.current
         && version(current)? >= version(&release.version)?
     {
-        ctx.status(&format!("Уже установлен Claude Desktop {current}."));
-        return Ok(());
+        if root.join("audio-v1").is_file() {
+            ctx.status(&format!("Уже установлен Claude Desktop {current}."));
+            return Ok(());
+        }
+        if state.previous.is_some() {
+            upgrade = Some(root.as_path());
+        }
     }
     let stage = tempfile::Builder::new()
         .prefix("u-")
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(&folder)
         .map_err(io_error)?;
-    let root = build(ctx, stage.path(), &release)?;
+    let root = build(ctx, stage.path(), &release, upgrade)?;
     if !available(ctx, &root)? {
         return Err("Не удалось проверить собранный образ Claude Desktop.".into());
     }

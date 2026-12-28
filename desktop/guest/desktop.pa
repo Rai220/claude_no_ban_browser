@@ -1,0 +1,8 @@
+# Session-local PulseAudio. No hardware discovery, TCP listener, or persistent state.
+.fail
+load-module module-native-protocol-unix socket=/tmp/runtime-claude/audio.sock
+load-module module-null-sink sink_name=desktop_out format=s16le rate=48000 channels=2 sink_properties=device.description=Mac_Speakers
+load-module module-null-sink sink_name=desktop_in format=s16le rate=48000 channels=1 channel_map=mono sink_properties=device.description=Microphone_Bridge
+load-module module-remap-source source_name=desktop_mic master=desktop_in.monitor channels=1 channel_map=mono master_channel_map=mono source_properties=device.description=Mac_Microphone
+set-default-sink desktop_out
+set-default-source desktop_mic

@@ -61,10 +61,10 @@ function test() {
   expect({cmd: "ready"});
   assert.equal((html.match(/<section class="appCard">/g) || []).length, 2);
   assert.match(html, /Claude Code — Терминал/);
-  assert.match(html, /Claude Desktop — Окно/);
+  assert.ok(html.includes("<strong>Claude Desktop</strong>"));
   assert.match(html, /macOS 14\+.*Podman.*rootless.*GnuPG/);
   assert.match(html, /~\/Applications/);
-  assert.match(html, /id="desktopOpen">Открыть окно/);
+  assert.ok(html.includes('id="desktopOpen">Открыть</button>'));
   assert.match(html, /id="cliOpen">Открыть терминал/);
   status();
   assert.ok(nodes.appsPanel.hidden);

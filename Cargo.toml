@@ -1,6 +1,6 @@
 [package]
 name = "minibrowser"
-version = "1.0.0"
+version = "1.0.6"
 edition = "2024"
 
 [dependencies]
@@ -26,7 +26,10 @@ wry = { version = "0.58.2", features = ["mac-proxy"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AudioQueue", "objc2-core-audio-types", "objc2-core-foundation"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSImage", "NSAlert", "NSOpenPanel", "NSPasteboard", "NSImageView", "NSSavePanel", "NSPanel", "NSWindow", "NSBitmapImageRep", "NSImageRep", "NSButton", "NSControl", "NSView", "NSResponder", "NSRunningApplication"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSUUID", "NSLocale", "NSGeometry", "NSUserDefaults"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDate", "NSRunLoop", "NSDictionary", "NSError", "NSString", "NSURL", "NSUUID", "NSLocale", "NSGeometry", "NSUserDefaults"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWebView", "WKSnapshotConfiguration", "WKContentWorld", "WKFrameInfo", "block2", "WKUIDelegate", "WKContentRuleListStore", "WKContentRuleList", "WKUserContentController", "objc2-app-kit"] }

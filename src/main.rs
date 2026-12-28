@@ -6,6 +6,7 @@ compile_error!("minibrowser requires macOS 14 or newer");
 
 mod apps;
 mod guest;
+mod mac_audio;
 mod mac_build;
 mod mac_companion;
 mod mac_viewer;

@@ -10,6 +10,10 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
     fi
     exec dbus-run-session -- /bin/sh /opt/desktop.sh
 fi
+# Older hosts can still open this image without the audio bridge.
+if [ -n "${PULSE_SERVER:-}" ]; then
+    /bin/sh /opt/audio.sh start || echo "Audio unavailable" >&2
+fi
 # All sockets live inside a network namespace containing only lo.
 Xtigervnc :1 -localhost yes -rfbport -1 -rfbunixpath /tmp/desktop.rfb -SecurityTypes None -nolisten tcp \
     -geometry 1200x820 -depth 24 -desktop 'Claude Desktop' -SendPrimary=0 -SetPrimary=0 \

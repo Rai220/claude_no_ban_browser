@@ -77,7 +77,7 @@ pub fn desktop_link(menu: &Menu, linked: bool) {
     let current = app.items().into_iter().position(|item| item.id().0 == "desktop_open");
     match (linked, current) {
         (true, None) => {
-            let item = MenuItem::with_id("desktop_open", "Claude Desktop — Окно", true, None);
+            let item = MenuItem::with_id("desktop_open", "Claude Desktop", true, None);
             let _ = app.insert(&item, 3);
             let sharing = MenuItem::with_id("desktop_tab", TAB_START, true, None);
             let _ = app.insert(&sharing, 4);

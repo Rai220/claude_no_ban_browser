@@ -1,5 +1,6 @@
 FROM localhost/claude-us-package:20.3155.1
 COPY paired-browser.desktop /usr/share/applications/paired-browser.desktop
-COPY mac_places.py tools_server.py handoff.py check.py desktop.sh openbox.xml bridge.py /opt/
+USER 1000:1000
+COPY audio.sh desktop.pa mac_places.py tools_server.py handoff.py check.py desktop.sh openbox.xml bridge.py /opt/
 COPY --chmod=0755 browser /opt/browser
 ENTRYPOINT ["/usr/bin/python3", "-I", "/opt/bridge.py"]

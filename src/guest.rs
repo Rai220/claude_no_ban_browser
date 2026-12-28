@@ -1,9 +1,11 @@
-//! Host end of the framed Podman stdio channel. No TCP port is exposed by the guest.
+//! Desktop and CLI share the same egress policy. The host relay can connect
+//! only to the loopback SOCKS listener of the selected SSH tunnel. Target
+//! names are passed to SSH, never resolved through the Mac's network.
 use crate::apps::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc, Mutex,
@@ -13,18 +15,6 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-const VENDOR: &[&str] = &[
-    "claude.ai",
-    "claude.com",
-    "claude.dev",
-    "claude.site",
-    "claudeusercontent.com",
-    "claudeusercontent.net",
-    "claudemcpcontent.com",
-    "anthropic.com",
-    "anthropic.ai",
-    "anthropicusercontent.com",
-];
 const DENY: &[&str] = &[
     "localhost",
     "local",
@@ -44,9 +34,9 @@ const DENY: &[&str] = &[
     "gs-loc.apple.com",
 ];
 const VENDOR_TEST: &str = "https://downloads.claude.ai/claude-desktop/key.asc";
-const DIRECT_TEST: &str = "https://example.com/";
+const EXTERNAL_TEST: &str = "https://example.com/";
 
-fn destination(line: &[u8], strict: bool) -> io::Result<(String, u16, bool)> {
+fn destination(line: &[u8]) -> io::Result<(String, u16)> {
     let s = std::str::from_utf8(line).map_err(|_| invalid())?;
     let rest = s.strip_prefix("CONNECT ").ok_or_else(invalid)?;
     let (authority, http) = rest.split_once(' ').ok_or_else(invalid)?;
@@ -70,119 +60,38 @@ fn destination(line: &[u8], strict: bool) -> io::Result<(String, u16, bool)> {
     {
         return Err(invalid());
     }
-    let via = strict || VENDOR.iter().any(subdomain);
-    Ok((
-        host,
-        port.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(invalid)?,
-        via,
-    ))
+    let port = port.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(invalid)?;
+    Ok((host, port))
 }
 
-fn public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v) => {
-            let [a, b, c, _] = v.octets();
-            !v.is_loopback()
-                && !v.is_private()
-                && !v.is_link_local()
-                && !v.is_documentation()
-                && a != 0
-                && a < 224
-                && !(a == 100 && (64..128).contains(&b))
-                && !(a == 198 && (b == 18 || b == 19))
-                && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
-        }
-        IpAddr::V6(v) => {
-            let [a, b, ..] = v.segments();
-            (0x2000..0x4000).contains(&a)
-                && a != 0x2002
-                && !(a == 0x2001 && (b <= 0x1ff || b == 0xdb8))
-                && (a & 0xfff0) != 0x3ff0
-        }
-    }
-}
-// Resolve once and connect to those exact IPs. Reject a mixed result in its
-// entirety, including a canonical name classified as protected or local.
-fn direct_addresses(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    use std::ffi::{CStr, CString};
-    let name = CString::new(format!("{host}.")).map_err(|_| invalid())?;
-    let mut result = std::ptr::null_mut();
-    // SAFETY: zero is a valid initial value for all fields of addrinfo.
-    let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
-    hints.ai_flags = libc::AI_CANONNAME;
-    hints.ai_socktype = libc::SOCK_STREAM;
-    hints.ai_protocol = libc::IPPROTO_TCP;
-    // SAFETY: getaddrinfo borrows a NUL-terminated name, hints, and an output pointer.
-    if unsafe { libc::getaddrinfo(name.as_ptr(), std::ptr::null(), &hints, &mut result) } != 0
-        || result.is_null()
-    {
-        return Err(invalid());
-    }
-    struct Answers(*mut libc::addrinfo);
-    impl Drop for Answers {
-        fn drop(&mut self) {
-            // SAFETY: this is the unmodified head of the list returned by getaddrinfo.
-            unsafe { libc::freeaddrinfo(self.0) };
-        }
-    }
-    let answers = Answers(result);
-    let mut current = answers.0;
-    let mut addresses = Vec::new();
-    // SAFETY: the OS owns the linked list, strings, and family-specific
-    // sockaddr structures until Answers is dropped. No pointers escape.
-    unsafe {
-        while let Some(a) = current.as_ref() {
-            if !a.ai_canonname.is_null() {
-                let canonical = CStr::from_ptr(a.ai_canonname).to_str().map_err(|_| invalid())?;
-                let request = format!("CONNECT {canonical}:{port} HTTP/1.1");
-                if destination(request.as_bytes(), false)?.2 {
-                    return Err(invalid());
-                }
-            }
-            if a.ai_addr.is_null() {
-                return Err(invalid());
-            }
-            let ip = match a.ai_family {
-                libc::AF_INET if a.ai_addrlen as usize >= size_of::<libc::sockaddr_in>() => {
-                    let v = &*a.ai_addr.cast::<libc::sockaddr_in>();
-                    IpAddr::from(v.sin_addr.s_addr.to_ne_bytes())
-                }
-                libc::AF_INET6 if a.ai_addrlen as usize >= size_of::<libc::sockaddr_in6>() => {
-                    let v = &*a.ai_addr.cast::<libc::sockaddr_in6>();
-                    if v.sin6_scope_id != 0 {
-                        return Err(invalid());
-                    }
-                    IpAddr::from(v.sin6_addr.s6_addr)
-                }
-                _ => return Err(invalid()),
-            };
-            if !public(ip) {
-                return Err(invalid());
-            }
-            addresses.push(SocketAddr::new(ip, port));
-            current = a.ai_next;
-        }
-    }
-    Ok(addresses)
+struct TunnelStream<'a> {
+    ctx: &'a Context,
+    local: u16,
+    socket: TcpStream,
 }
 
-fn dial(ctx: &Context, host: &str, port: u16, ssh: bool) -> io::Result<TcpStream> {
+impl<'a> TunnelStream<'a> {
+    fn open(ctx: &'a Context, host: &str, port: u16) -> io::Result<Self> {
+        let local = ctx.port().map_err(|_| invalid())?;
+        let socket = connect_socks(local, host, port)?;
+        let stream = Self { ctx, local, socket };
+        stream.check()?;
+        Ok(stream)
+    }
+
+    // A shared SSH process may outlive this particular profile's authorization.
+    // Stop forwarding existing streams too if the lease is blocked or replaced.
+    fn check(&self) -> io::Result<()> {
+        if self.ctx.port() != Ok(self.local) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
+}
+
+fn connect_socks(local: u16, host: &str, port: u16) -> io::Result<TcpStream> {
     let timeout = Duration::from_secs(20);
-    if !ssh {
-        let addresses = direct_addresses(host, port)?;
-        let start = Instant::now();
-        for addr in addresses {
-            let Some(left) = timeout.checked_sub(start.elapsed()) else {
-                break;
-            };
-            if let Ok(socket) = TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(5))) {
-                return Ok(socket);
-            }
-        }
-        return Err(invalid());
-    }
     // The name goes in the SOCKS request, including for DNS resolution.
-    let local = ctx.port().map_err(|_| invalid())?;
     let mut socket = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], local)), timeout)?;
     socket.set_read_timeout(Some(timeout))?;
     socket.set_write_timeout(Some(timeout))?;
@@ -211,16 +120,13 @@ fn dial(ctx: &Context, host: &str, port: u16, ssh: bool) -> io::Result<TcpStream
         _ => return Err(invalid()),
     };
     socket.read_exact(&mut vec![0; n + 2])?;
-    if ctx.port() != Ok(local) {
-        return Err(invalid());
-    }
     Ok(socket)
 }
 
 #[derive(Default)]
 pub struct Evidence {
     pub vendor: AtomicBool,
-    pub direct: AtomicBool,
+    external: AtomicBool,
     pub claude: AtomicBool,
     pub closed: AtomicBool,
 }
@@ -298,7 +204,6 @@ impl Relay {
         self: &Arc<Self>,
         mut input: impl Read,
         ctx: &Arc<Context>,
-        strict: bool,
         events: &Arc<Evidence>,
     ) -> io::Result<()> {
         while let Some((id, block)) = read_frame(&mut input)? {
@@ -322,20 +227,20 @@ impl Relay {
                 drop(streams);
                 let (worker, context, seen) = (self.clone(), ctx.clone(), events.clone());
                 thread::Builder::new().spawn(move || {
-                    if let Ok((host, port, via)) = destination(&request, strict)
-                        && let Ok(socket) = dial(&context, &host, port, via)
+                    if let Ok((host, port)) = destination(&request)
+                        && let Ok(stream) = TunnelStream::open(&context, &host, port)
                     {
                         if port == 443 {
                             match host.as_str() {
-                                "downloads.claude.ai" if via => seen.vendor.store(true, Ordering::Release),
-                                "example.com" if !via => seen.direct.store(true, Ordering::Release),
-                                "claude.ai" | "assets-proxy.anthropic.com" if via => {
+                                "downloads.claude.ai" => seen.vendor.store(true, Ordering::Release),
+                                "example.com" => seen.external.store(true, Ordering::Release),
+                                "claude.ai" | "assets-proxy.anthropic.com" => {
                                     seen.claude.store(true, Ordering::Release)
                                 }
                                 _ => {}
                             }
                         }
-                        let _ = worker.session(id, socket, queue, granted);
+                        let _ = worker.session(id, stream, queue, granted);
                     } else {
                         let _ = worker.send(id, Some(FAIL.to_vec()));
                     }
@@ -360,7 +265,8 @@ impl Relay {
         Ok(())
     }
 
-    fn upload(&self, id: u32, mut socket: &TcpStream, first: Vec<u8>, credit: Receiver<()>) {
+    fn upload(&self, id: u32, stream: &TunnelStream<'_>, first: Vec<u8>, credit: Receiver<()>) {
+        let mut socket = &stream.socket;
         let mut pending = Some(first).filter(|d| !d.is_empty());
         let mut buf = vec![0; BLOCK];
         // One token grants exactly BATCH frames. Initially two tokens are available.
@@ -375,7 +281,8 @@ impl Relay {
                             Ok(n) => break buf[..n].to_vec(),
                             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                                if !self.streams.lock().unwrap().contains_key(&id) {
+                                if stream.check().is_err() || !self.streams.lock().unwrap().contains_key(&id)
+                                {
                                     return;
                                 }
                             }
@@ -383,16 +290,18 @@ impl Relay {
                         }
                     }
                 };
-                if self.send(id, Some(data)).is_err() {
+                if stream.check().is_err() || self.send(id, Some(data)).is_err() {
                     return;
                 }
             }
         }
     }
 
-    fn download(&self, id: u32, mut socket: &TcpStream, queue: Receiver<Vec<u8>>) -> io::Result<()> {
+    fn download(&self, id: u32, stream: &TunnelStream<'_>, queue: Receiver<Vec<u8>>) -> io::Result<()> {
+        let mut socket = &stream.socket;
         let mut count = 0;
         for block in queue {
+            stream.check()?;
             socket.write_all(&block)?;
             count += 1;
             if count == BATCH {
@@ -406,19 +315,20 @@ impl Relay {
     fn session(
         &self,
         id: u32,
-        socket: TcpStream,
+        stream: TunnelStream<'_>,
         queue: Receiver<Vec<u8>>,
         credit: Receiver<()>,
     ) -> io::Result<()> {
+        let socket = &stream.socket;
         socket.set_write_timeout(Some(Duration::from_secs(60)))?;
         socket.set_read_timeout(Some(Duration::from_millis(500)))?;
         thread::scope(|scope| {
             let tx = thread::Builder::new().spawn_scoped(scope, || {
-                self.upload(id, &socket, OK.to_vec(), credit);
+                self.upload(id, &stream, OK.to_vec(), credit);
                 self.remove(id);
             });
             if tx.is_ok() {
-                let _ = self.download(id, &socket, queue);
+                let _ = self.download(id, &stream, queue);
             }
             self.remove(id);
             let _ = socket.shutdown(Shutdown::Both);
@@ -427,7 +337,7 @@ impl Relay {
     }
 }
 
-fn attach(ctx: Arc<Context>, child: &mut Child, strict: bool) -> Arc<Evidence> {
+fn attach(ctx: Arc<Context>, child: &mut Child) -> Arc<Evidence> {
     let events = Arc::new(Evidence::default());
     let mut sink = child.stdin.take().unwrap();
     let source = child.stdout.take().unwrap();
@@ -447,7 +357,7 @@ fn attach(ctx: Arc<Context>, child: &mut Child, strict: bool) -> Arc<Evidence> {
     });
     let read_events = events.clone();
     thread::spawn(move || {
-        let _ = relay.incoming(source, &ctx, strict, &read_events);
+        let _ = relay.incoming(source, &ctx, &read_events);
         read_events.closed.store(true, Ordering::Release);
         relay.streams.lock().unwrap().clear();
     });
@@ -493,12 +403,44 @@ impl Mount {
         }
     }
 }
+// Only the process capabilities and user namespace depend on the client.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Client {
+    Desktop,
+    Cli,
+}
+
+/// Long-lived Podman exec. Closing stdin also releases its guest-side helper.
+pub(crate) struct ExecPipe(pub Child);
+
+impl ExecPipe {
+    pub fn alive(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for ExecPipe {
+    fn drop(&mut self) {
+        // EOF stops the actual guest process. Killing the local Podman
+        // command without delivering EOF leaves the remote process running.
+        drop(self.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if !self.alive() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 pub struct Guest {
     pub ctx: Arc<Context>,
     pub cid: String,
     child: Child,
     pub events: Arc<Evidence>,
-    strict: bool,
 }
 pub fn is_id(s: &str) -> bool {
     s.len() == 64
@@ -560,7 +502,7 @@ impl Guest {
         ctx: Arc<Context>,
         image: &str,
         name: &str,
-        strict: bool,
+        client: Client,
         mounts: &[Mount],
         extra: &[String],
     ) -> Result<Self> {
@@ -592,12 +534,12 @@ impl Guest {
         .arg(format!("--label=local.minibrowser.session={mark}"))
         .arg(format!("--tz={zone}"))
         .arg(format!("--env=TZ={zone}"));
-        if strict {
+        if client == Client::Cli {
             cmd.arg("--user=1000:1000");
         } else {
             cmd.args(["--cap-add=SYS_CHROOT", "--shm-size=512m", "--pids-limit=1024"]);
         }
-        if strict || mounts.iter().any(|m| m.bind) {
+        if client == Client::Cli || mounts.iter().any(|m| m.bind) {
             cmd.arg("--userns=keep-id:uid=1000,gid=1000");
         }
         if !mounts.iter().any(|m| m.dest == "/home/claude") {
@@ -610,13 +552,12 @@ impl Guest {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "Не удалось запустить изолированное приложение.")?;
-        let events = attach(ctx.clone(), &mut child, strict);
+        let events = attach(ctx.clone(), &mut child);
         let mut session = Self {
             ctx,
             cid: String::new(),
             child,
             events,
-            strict,
         };
         for _ in 0..100 {
             if !session.alive() {
@@ -697,6 +638,10 @@ impl Guest {
                 "--fail",
                 "--max-time",
                 "15",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_connect} %{response_code}",
                 "--noproxy",
                 "",
                 "--proxy",
@@ -705,34 +650,49 @@ impl Guest {
             ])
             .output()
             .map_err(|_| "Не удалось проверить сеть.")?;
-        match ret.status.code() {
-            Some(0) => Ok(true),
-            Some(22 | 56) => Ok(false),
-            _ => Err("Проверка HTTPS не завершена.".into()),
+        // Only a refusal from our local CONNECT proxy counts as blocked.
+        // A failed TLS handshake, HTTP error or timeout is inconclusive.
+        probe_result(ret.status.code(), &ret.stdout)
+    }
+    fn check_online(&self) -> Result<()> {
+        self.preflight()?;
+        self.events.external.store(false, Ordering::Release);
+        if !self.probe(EXTERNAL_TEST)? || !self.events.external.load(Ordering::Acquire) {
+            return Err("Не подтверждён маршрут example.com через SSH.".into());
         }
+        self.ctx.check()
     }
     pub fn network_test(&self) -> Result<()> {
-        self.preflight()?;
-        if !self.probe(DIRECT_TEST)? {
-            return Err("Проверка внешнего HTTPS не прошла.".into());
-        }
-        if !self.strict && !self.events.direct.load(Ordering::Acquire) {
-            return Err("Прямой маршрут не подтверждён.".into());
-        }
+        self.check_online()?;
+        self.ctx
+            .status("PASS · downloads.claude.ai и example.com доступны через SSH");
         self.ctx.disconnect();
         let result = (|| {
             self.output(&["python3", "-I", "/opt/check.py"])?;
-            if self.probe(VENDOR_TEST)? || self.probe(DIRECT_TEST)? == self.strict {
-                return Err("Ошибка проверки блокировки без SSH.".to_owned());
+            for url in [VENDOR_TEST, EXTERNAL_TEST] {
+                if self.probe(url)? {
+                    return Err(format!("Без SSH остался доступ к {url}"));
+                }
             }
+            self.ctx.status(
+                "PASS · без SSH localhost доступен, оба CONNECT отклонены (502), прямые IPv4 и IPv6 закрыты",
+            );
             Ok(())
         })();
         self.ctx.reconnect()?;
         result?;
-        self.preflight()?;
+        self.check_online()?;
         self.ctx
-            .status("PASS · прямые IPv4 и IPv6 закрыты, потеря SSH проверена, маршрут восстановлен");
+            .status("PASS · после восстановления SSH снова доступны оба адреса");
         Ok(())
+    }
+}
+
+fn probe_result(code: Option<i32>, output: &[u8]) -> Result<bool> {
+    match (code, output) {
+        (Some(0), b"200 200") => Ok(true),
+        (Some(22 | 56), b"502 000") => Ok(false),
+        _ => Err("Проверка HTTPS не дала однозначного результата.".into()),
     }
 }
 
@@ -753,22 +713,46 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn route(host: &str, strict: bool) -> io::Result<bool> {
-        destination(format!("CONNECT {host}:443 HTTP/1.1").as_bytes(), strict).map(|t| t.2)
+    #[test]
+    fn every_destination_uses_ssh_and_remote_dns() {
+        use std::net::TcpListener;
+        for name in [
+            "downloads.claude.ai",
+            "api.anthropic.com",
+            "example.com",
+            "unlisted.example.org",
+        ] {
+            let line = format!("CONNECT {}.:443 HTTP/1.1", name.to_uppercase());
+            let (host, port) = destination(line.as_bytes()).unwrap();
+            assert_eq!((host.as_str(), port), (name, 443));
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let local = listener.local_addr().unwrap().port();
+            let thread = thread::spawn(move || {
+                let (mut socket, peer) = listener.accept().unwrap();
+                assert!(peer.ip().is_loopback());
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut hello = [0; 3];
+                socket.read_exact(&mut hello).unwrap();
+                assert_eq!(hello, [5, 1, 0]);
+                socket.write_all(&[5, 0]).unwrap();
+                let mut request = vec![0; 7 + name.len()];
+                socket.read_exact(&mut request).unwrap();
+                assert_eq!(&request[..5], &[5, 1, 0, 3, name.len() as u8]);
+                assert_eq!(&request[5..request.len() - 2], name.as_bytes());
+                assert_eq!(&request[request.len() - 2..], &443u16.to_be_bytes());
+                socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            });
+            let socket = connect_socks(local, &host, port).unwrap();
+            assert_eq!(
+                socket.peer_addr().unwrap(),
+                SocketAddr::from(([127, 0, 0, 1], local))
+            );
+            thread.join().unwrap();
+        }
     }
 
     #[test]
-    fn routing_keeps_vendor_dns_remote_and_default_cli_strict() {
-        for domain in VENDOR {
-            for name in [domain.to_string(), format!("api.{}.", domain.to_uppercase())] {
-                assert!(route(&name, false).unwrap());
-                assert!(route(&name, true).unwrap());
-            }
-        }
-        for host in ["example.com", "myclaude.ai", "claude.ai.example.net"] {
-            assert!(!route(host, false).unwrap());
-            assert!(route(host, true).unwrap());
-        }
+    fn loopback_stays_in_guest_and_disallowed_destinations_stay_blocked() {
         for host in [
             "local",
             "host.local",
@@ -777,6 +761,9 @@ mod tests {
             "127.0.0.1",
             "[::1]",
             "localhost.",
+            "foo.localhost",
+            "127.0.0.2",
+            "10.0.0.1",
             "x..claude.ai",
             "x.claude.ai..",
             "geolocation.googleapis.com",
@@ -784,8 +771,10 @@ mod tests {
             "-a.b",
             "a.b:443",
         ] {
-            assert!(route(host, false).is_err(), "{host}");
-            assert!(route(host, true).is_err(), "{host}");
+            assert!(
+                destination(format!("CONNECT {host}:443 HTTP/1.1").as_bytes()).is_err(),
+                "{host}"
+            );
         }
         for line in [
             "GET claude.ai:443 HTTP/1.1",
@@ -793,31 +782,16 @@ mod tests {
             "CONNECT example.com:65536 HTTP/1.1",
             "CONNECT example.com:443 HTTP/1.1\r\n",
         ] {
-            assert!(destination(line.as_bytes(), false).is_err());
+            assert!(destination(line.as_bytes()).is_err());
         }
     }
 
     #[test]
-    fn only_global_numeric_addresses_after_resolution() {
-        for ip in [
-            "::1",
-            "fe80::3",
-            "::ffff:127.0.0.1",
-            "2002:aaaa::",
-            "2001:db8::1",
-            "fc00::1",
-            "10.0.0.1",
-            "127.0.0.1",
-            "192.168.0.2",
-            "100.64.0.2",
-            "169.254.1.1",
-            "0.0.0.0",
-            "224.0.0.1",
-        ] {
-            assert!(!public(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in ["1.1.1.1", "2606:4700:4700::1111"] {
-            assert!(public(ip.parse().unwrap()));
+    fn offline_check_requires_an_explicit_proxy_rejection() {
+        assert_eq!(probe_result(Some(0), b"200 200"), Ok(true));
+        assert_eq!(probe_result(Some(56), b"502 000"), Ok(false));
+        for (status, output) in [(22, "200 403"), (56, "200 000"), (28, "000 000"), (0, "000 200")] {
+            assert!(probe_result(Some(status), output.as_bytes()).is_err());
         }
     }
 

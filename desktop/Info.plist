@@ -6,12 +6,13 @@
     <key>CFBundleExecutable</key><string>ClaudeUS</string>
     <key>CFBundleIconFile</key><string>ClaudeUS.icns</string>
     <key>CFBundleIdentifier</key><string>local.minibrowser.claude-us-desktop</string>
-    <key>CFBundleName</key><string>Claude Desktop — Окно</string>
-    <key>CFBundleDisplayName</key><string>Claude Desktop — Окно</string>
+    <key>CFBundleName</key><string>Claude Desktop</string>
+    <key>CFBundleDisplayName</key><string>Claude Desktop</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSMicrophoneUsageDescription</key><string>Для голосового ввода в Claude Desktop. Отключить микрофон можно в меню «Звук».</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict>

@@ -157,15 +157,20 @@ impl Request {
 }
 
 fn asset(root: &Path, name: &str) -> Option<(Vec<u8>, &'static str)> {
-    let name = if name.is_empty() { "index.html" } else { name };
-    let mime = if name == "index.html" {
-        "text/html"
-    } else if name.ends_with(".js")
-        && (name == "viewer.js" || name.starts_with("core/") || name.starts_with("vendor/"))
-    {
-        "text/javascript"
-    } else {
-        return None;
+    // The window and its JS must upgrade together, including when reusing
+    // a previously installed Linux client. Only noVNC belongs to the image.
+    match name {
+        "" | "index.html" => {
+            return Some((include_bytes!("../desktop/web/index.html").to_vec(), "text/html"));
+        }
+        "viewer.js" => {
+            return Some((
+                include_bytes!("../desktop/web/viewer.js").to_vec(),
+                "text/javascript",
+            ));
+        }
+        _ if name.ends_with(".js") && (name.starts_with("core/") || name.starts_with("vendor/")) => {}
+        _ => return None,
     };
     let mut path = root.to_path_buf();
     for part in name.split('/') {
@@ -186,7 +191,7 @@ fn asset(root: &Path, name: &str) -> Option<(Vec<u8>, &'static str)> {
     if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
         return None;
     }
-    Some((fs::read(path).ok()?, mime))
+    Some((fs::read(path).ok()?, "text/javascript"))
 }
 
 fn prepare_stream(stream: &TcpStream) -> io::Result<()> {
@@ -429,7 +434,14 @@ mod tests {
             fs::write(root.join(name), "example").unwrap();
         }
         std::os::unix::fs::symlink(root.join("outside.js"), root.join("core/link.js")).unwrap();
-        assert_eq!(asset(root, "").unwrap().1, "text/html");
+        assert_eq!(
+            asset(root, "").unwrap().0,
+            include_bytes!("../desktop/web/index.html")
+        );
+        assert_eq!(
+            asset(root, "viewer.js").unwrap().0,
+            include_bytes!("../desktop/web/viewer.js")
+        );
         assert_eq!(asset(root, "core/rfb.js").unwrap().1, "text/javascript");
         for name in [
             "core/link.js",

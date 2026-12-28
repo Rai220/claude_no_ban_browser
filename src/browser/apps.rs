@@ -235,7 +235,7 @@ fn run(
     };
     if task == "open-desktop" {
         apps::open_window(&profile)?;
-        out.message = "Открываю Claude Desktop — Окно…".into();
+        out.message = "Открываю Claude Desktop…".into();
     } else if matches!(task, "open-cli" | "open-project") {
         mac_cli::terminal(&profile, project)?;
         out.message = "Открываю Claude Code — Терминал…".into();
@@ -254,7 +254,7 @@ fn run(
             "install-desktop" => {
                 apps::install_desktop(&ctx)?;
                 out.desktop = Some(true);
-                out.message = "Claude Desktop — Окно установлено в папку приложений пользователя.".into();
+                out.message = "Claude Desktop установлен в папку приложений пользователя.".into();
             }
             _ => return Err("Неизвестная команда.".into()),
         }

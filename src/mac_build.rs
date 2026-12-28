@@ -255,8 +255,8 @@ fn build_layer(ctx: &Context, base_tag: &str, recipe: &str, digest: &str, plan: 
                 "--network=none",
                 "--pull=never",
                 "--http-proxy=false",
+                "--entrypoint=/usr/bin/apt-get",
                 &tag,
-                "apt-get",
                 "--print-uris",
                 "-o",
                 "Acquire::ForceHash=SHA256",
@@ -296,6 +296,59 @@ fn build_layer(ctx: &Context, base_tag: &str, recipe: &str, digest: &str, plan: 
     result
 }
 
+// Upgrade a pinned Desktop image without fetching the vendor package again.
+// Revalidate the signed APT indexes included in that image. Older indexes may
+// have expired, in which case use a fresh set via the profile's SSH tunnel.
+pub fn audio_layer(ctx: &Context, image: &str) -> Result<String, String> {
+    if !crate::guest::is_id(image) {
+        return Err(DISK.into());
+    }
+    let recipe = "apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils && rm -rf /var/lib/apt/lists/*";
+    let digest = fingerprint(image, recipe);
+    let tag = format!("localhost/mb-desktop-audio:{digest}");
+    let inspect = ctx
+        .podman()?
+        .args(["image", "inspect", &tag])
+        .output()
+        .map_err(|_| DISK)?;
+    if inspect.status.success() && cached(&inspect.stdout, &digest) {
+        return Ok(tag);
+    }
+    let work = tempfile::tempdir().map_err(|_| DISK)?;
+    let plan = work.path();
+    let update =
+        "apt-get -o Acquire::By-Hash=no -o Acquire::Languages=none -o APT::Update::Error-Mode=any update";
+    let fresh = ctx
+        .podman()?
+        .args([
+            "run",
+            "--network=none",
+            "--http-proxy=false",
+            "--pull=never",
+            "--rm",
+            "--user=0:0",
+            "--entrypoint=/bin/sh",
+            image,
+            "-ec",
+            update,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| DISK)?
+        .status
+        .success();
+    let indices = if fresh {
+        ""
+    } else {
+        fetch_indices(ctx, plan)?;
+        "COPY --chmod=755 repo /repo"
+    };
+    let file = format!("FROM {image}\nUSER 0:0\n{indices}\nRUN {update}\n");
+    fs::write(plan.join("Containerfile"), file).map_err(|_| DISK)?;
+    build_layer(ctx, &tag, recipe, &digest, plan)?;
+    Ok(tag)
+}
+
 pub fn ensure(ctx: &Context, base_tag: &str, recipe: &str) -> Result<(), String> {
     if !matches!(
         base_tag,
@@ -331,6 +384,13 @@ pub fn ensure(ctx: &Context, base_tag: &str, recipe: &str) -> Result<(), String>
         None,
         "Базовая система Debian",
     )?;
+    fetch_indices(ctx, plan)?;
+    ctx.check()?;
+    build_layer(ctx, base_tag, &recipe, &digest, plan)
+}
+
+fn fetch_indices(ctx: &Context, plan: &Path) -> Result<(), String> {
+    let arch = ctx.arch();
     let index = format!("main/binary-{arch}/Packages.xz");
     for suite in SUITES {
         let name = suite.rsplit('/').next().unwrap();
@@ -341,8 +401,7 @@ pub fn ensure(ctx: &Context, base_tag: &str, recipe: &str) -> Result<(), String>
             fetch(ctx, &url, &dest, None, None, &format!("{label} · {name}"))?;
         }
     }
-    ctx.check()?;
-    build_layer(ctx, base_tag, &recipe, &digest, plan)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use crate::{
     apps::{self, Context, Result},
     desktop_tunnel,
-    guest::{Guest, Mount},
+    guest::{Client, ExecPipe, Guest, Mount},
+    mac_audio::Audio,
     mac_companion::Companion,
     mac_desktop,
     mac_tools::Tools,
@@ -12,7 +13,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -177,19 +178,108 @@ fn access(mode: &str, mounts: &mut Vec<Mount>) -> Result<Vec<String>> {
     Ok(args)
 }
 
+// Only the native window writes this pipe. Binary frames avoid routing a
+// screenshot through JS, base64, a temporary file, or process arguments.
+pub const MAX_PNG: usize = 16 * 1024 * 1024;
+pub enum Input {
+    Line(String),
+    Png(Vec<u8>),
+    Mic(u64, Vec<u8>),
+}
+impl Input {
+    pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
+        match self {
+            Self::Line(line) => writeln!(out, "{line}"),
+            Self::Mic(id, bytes) => {
+                writeln!(out, "MIC-PCM {id} {}", bytes.len())?;
+                out.write_all(bytes)
+            }
+            Self::Png(bytes) => {
+                writeln!(out, "PASTE-PNG {}", bytes.len())?;
+                out.write_all(bytes)
+            }
+        }
+    }
+
+    pub(crate) fn read_from(mut input: impl BufRead) -> io::Result<Self> {
+        let mut line = String::new();
+        input.by_ref().take(12 * 1024 * 1024 + 1).read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        line.pop();
+        if let Some(frame) = line.strip_prefix("MIC-PCM ") {
+            let (id, len) = frame.split_once(' ').ok_or(io::ErrorKind::InvalidData)?;
+            let id = id
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n != 0)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let len = len
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (2..=crate::mac_audio::device::MONO).contains(n) && n.is_multiple_of(2))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let mut data = vec![0; len];
+            input.read_exact(&mut data)?;
+            return Ok(Self::Mic(id, data));
+        }
+        let Some(n) = line.strip_prefix("PASTE-PNG ") else {
+            return Ok(Self::Line(line));
+        };
+        let len = n
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (8..=MAX_PNG).contains(n))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut data = vec![0; len];
+        input.read_exact(&mut data)?;
+        if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self::Png(data))
+    }
+}
+
+// xclip forks the selection owner after reading stdin. Confirm ownership
+// and focus before sending Ctrl+V. The owning process exits on selection change.
+const PASTE: &str = r#"
+focus=$(xdotool getwindowfocus)
+xclip -selection clipboard -in -t image/png >/dev/null 2>&1
+xclip -selection clipboard -out -t TARGETS | grep -qx image/png
+test "$(xdotool getwindowfocus)" = "$focus"
+xdotool key --clearmodifiers ctrl+v
+"#;
+
+fn paste_png(mut cmd: std::process::Command, bytes: &[u8]) -> io::Result<bool> {
+    let mut child = cmd
+        .args(["timeout", "10", "sh", "-ec", PASTE])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let sent = child.stdin.take().expect("piped stdin").write_all(bytes);
+    Ok(child.wait()?.success() && sent.is_ok())
+}
+
 struct Control {
-    input: mpsc::Receiver<String>,
+    input: mpsc::Receiver<Input>,
     quit: Arc<AtomicBool>,
 }
 impl Control {
     fn new(test: bool) -> Self {
-        let (tx, input) = mpsc::channel();
+        let (tx, input) = mpsc::sync_channel(16);
         let quit = Arc::new(AtomicBool::new(false));
         if !test {
             let closed = quit.clone();
             thread::spawn(move || {
-                for line in io::stdin().lock().lines().map_while(std::result::Result::ok) {
-                    if line.len() > 12 * 1024 * 1024 || tx.send(line).is_err() {
+                let mut reader = io::stdin().lock();
+                while let Ok(command) = Input::read_from(&mut reader) {
+                    if matches!(command, Input::Mic(..)) {
+                        if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(command) {
+                            break;
+                        }
+                    } else if tx.send(command).is_err() {
                         break;
                     }
                 }
@@ -197,6 +287,12 @@ impl Control {
             });
         }
         Self { input, quit }
+    }
+    fn reply(&self) -> Result<String> {
+        match self.input.recv() {
+            Ok(Input::Line(line)) => Ok(line),
+            _ => Err(STOP.into()),
+        }
     }
     fn check(&self) -> Result<()> {
         if self.quit.load(Ordering::Acquire) {
@@ -243,7 +339,7 @@ fn select(args: &[String], ctrl: &Control) -> Result<Profile> {
         "CHOOSE {}",
         json!(profiles.iter().map(|(_, r)| r).collect::<Vec<_>>())
     ));
-    let answer = ctrl.input.recv().map_err(|_| STOP)?;
+    let answer = ctrl.reply()?;
     let fields = answer.split_ascii_whitespace().collect::<Vec<_>>();
     let ["SELECT", name, id, mode] = fields.as_slice() else {
         return Err(INVALID.into());
@@ -259,6 +355,54 @@ fn select(args: &[String], ctrl: &Control) -> Result<Profile> {
     Ok(profile)
 }
 
+// Electron can keep running in the tray after the user closes its last
+// managed window. The guest watcher emits a distinct exit status only after
+// a confirmed close. A failed observer must never terminate a working session.
+struct WindowWatch {
+    pipe: Option<ExecPipe>,
+    retry: Instant,
+}
+
+impl WindowWatch {
+    fn new() -> Self {
+        Self {
+            pipe: None,
+            retry: Instant::now(),
+        }
+    }
+
+    fn closed(&mut self, guest: &Guest) -> bool {
+        if let Some(pipe) = &mut self.pipe {
+            match pipe.0.try_wait() {
+                Ok(None) => return false,
+                Ok(Some(status)) if status.code() == Some(42) => return true,
+                _ => {
+                    self.pipe = None;
+                    self.retry = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+        if Instant::now() >= self.retry {
+            self.pipe = guest.exec(true).ok().and_then(|mut cmd| {
+                cmd.args([
+                    "/usr/bin/python3",
+                    "-I",
+                    "-c",
+                    include_str!("../desktop/guest/window_watch.py"),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+                .map(ExecPipe)
+            });
+            self.retry = Instant::now() + Duration::from_secs(2);
+        }
+        false
+    }
+}
+
 fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result<()> {
     ctrl.check()?;
     let mode = if test {
@@ -272,14 +416,24 @@ fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result
         say(&format!("MAC-HOME {mode} {}", ctx.zone()?));
         mounts.push(Mount::volume(volume, "/home/claude", true));
     }
-    let extra = access(&mode, &mut mounts)?;
+    let mut extra = access(&mode, &mut mounts)?;
+    let has_audio = root.join("audio-v1").is_file();
+    if has_audio {
+        extra.extend([
+            "--env=PULSE_SERVER=unix:/tmp/runtime-claude/audio.sock".into(),
+            "--env=PULSE_COOKIE=/tmp/runtime-claude/audio.cookie".into(),
+        ]);
+    }
+    if std::env::var("MINIBROWSER_DESKTOP_SCALE").as_deref() == Ok("2") {
+        extra.push("--env=GDK_SCALE=2".into());
+    }
     let image = fs::read_to_string(root.join("image-id")).map_err(|_| "Не найден образ Desktop.")?;
     let name = if test {
         format!("claude-us-check-{}", uuid::Uuid::new_v4().simple())
     } else {
         format!("claude-us-desktop-{}", ctx.uid()?)
     };
-    let mut guest = Guest::start(ctx.clone(), image.trim(), &name, false, &mounts, &extra)?;
+    let mut guest = Guest::start(ctx.clone(), image.trim(), &name, Client::Desktop, &mounts, &extra)?;
     if test {
         guest.network_test()?;
     }
@@ -331,7 +485,7 @@ fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result
             .map_err(|_| STOP)?;
         let pin = "[egress-proxy] pinned to fixed proxy at 127.0.0.1:17841";
         let command = format!(
-            "test -S /tmp/desktop.ws && wmctrl -lx | grep -qi com.anthropic.claude && tail -c +{offset} {log} | grep -qF '{pin}' && echo OK"
+            "test -S /tmp/desktop.ws && wmctrl -lx | awk 'tolower($3) ~ /[.]com[.]anthropic[.]claude$/ {{seen=1}} END {{exit !seen}}' && tail -c +{offset} {log} | grep -qF '{pin}' && echo OK"
         );
         let started = Instant::now();
         loop {
@@ -348,6 +502,15 @@ fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result
             thread::sleep(Duration::from_millis(300));
         }
         if test {
+            let sound_ready = has_audio
+                && guest.output(&["pactl", "get-default-sink"]).as_deref() == Ok("desktop_out")
+                && guest.output(&["pactl", "get-default-source"]).as_deref() == Ok("desktop_mic");
+            if has_audio && !sound_ready {
+                return Err("Не удалось проверить звуковые устройства контейнера.".into());
+            }
+            if sound_ready {
+                ctx.status("PASS · доступны виртуальные динамики и микрофон");
+            }
             let t = Instant::now();
             while !guest.events.claude.load(Ordering::Acquire) {
                 if t.elapsed() > Duration::from_secs(25) {
@@ -358,6 +521,13 @@ fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result
             ctx.status("PASS · окно Desktop открыто, фиксированный прокси и HTTPS через SSH подтверждены");
             return Ok(());
         }
+        let mut windows = WindowWatch::new();
+        let mut audio = if has_audio {
+            Some(Audio::start(&guest))
+        } else {
+            say("NOTICE Звук недоступен. Обновите Claude Desktop в панели «Приложения» minibrowser.");
+            None
+        };
         let view = Viewer::start(ctx.clone(), &guest.cid, &root.join("viewer"))?;
         say(&format!("URL {}", view.url));
         let t = Instant::now();
@@ -374,11 +544,20 @@ fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result
                     Err("Claude Desktop неожиданно завершился.".into())
                 };
             }
+            if windows.closed(&guest) {
+                // Hide the Mac view immediately. The existing cleanup path
+                // then releases the mic, calls and SSH lease and stops the guest.
+                say("WINDOW-CLOSED");
+                return Ok(());
+            }
             if let Some(c) = &companion {
                 c.check()?;
             }
             if let Some(tools) = &tools {
                 tools.check();
+            }
+            if let Some(bridge) = &mut audio {
+                bridge.check(&guest);
             }
             if ctx.port().is_err() {
                 if offline.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(120) {
@@ -391,8 +570,24 @@ fn session(ctx: Arc<Context>, root: &Path, ctrl: &Control, test: bool) -> Result
                 return Err("Локальное окно не подключилось.".into());
             }
             match ctrl.input.recv_timeout(Duration::from_millis(250)) {
-                Ok(line) => {
-                    if let Some(next) = line.strip_prefix("NEXT-HOME ") {
+                Ok(Input::Mic(id, data)) => {
+                    if let Some(bridge) = &audio {
+                        bridge.forward(&guest, id, data);
+                    }
+                }
+                Ok(Input::Png(bytes)) => {
+                    if !paste_png(guest.exec(true)?, &bytes).unwrap_or(false) {
+                        say(
+                            "NOTICE Не удалось вставить изображение. Выберите поле ввода и попробуйте ещё раз.",
+                        );
+                    }
+                }
+                Ok(Input::Line(line)) => {
+                    if line.starts_with("AUDIO ") {
+                        if let Some(bridge) = &mut audio {
+                            bridge.action(&guest, &line);
+                        }
+                    } else if let Some(next) = line.strip_prefix("NEXT-HOME ") {
                         if save_mode(&ctx.profile, next).is_ok() {
                             say("NOTICE Доступ к файлам изменится при следующем запуске.")
                         }
@@ -464,7 +659,7 @@ fn backend(args: &[String], test: bool, ctrl: &Control) -> Result<()> {
                     json!({"profile":ctx.profile.name,"current":current,"version":version,"size":size})
                 ));
                 let accepted = loop {
-                    let reply = ctrl.input.recv().map_err(|_| STOP)?;
+                    let reply = ctrl.reply()?;
                     if reply == "skip" {
                         if selected.is_none() {
                             return Ok(());
@@ -515,6 +710,47 @@ pub fn run(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn pcm_frames_are_bounded_and_do_not_mix_with_commands() {
+        let data = b"\0\xff\nPROFILE\n\0";
+        let mut wire = vec![];
+        Input::Mic(12, data.to_vec()).write_to(&mut wire).unwrap();
+        Input::Line("AUDIO mic-off".into()).write_to(&mut wire).unwrap();
+        let mut input = io::BufReader::with_capacity(2, wire.as_slice());
+        assert!(matches!(Input::read_from(&mut input), Ok(Input::Mic(12, got)) if got == data));
+        assert!(matches!(Input::read_from(&mut input), Ok(Input::Line(s)) if s == "AUDIO mic-off"));
+        for bad in [
+            "MIC-PCM 0 2\nab",
+            "MIC-PCM 2 0\n",
+            "MIC-PCM 2 1\na",
+            "MIC-PCM 1 962\n",
+            "MIC-PCM 1 2\na",
+        ] {
+            assert!(Input::read_from(bad.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn image_frames_do_not_consume_or_inject_commands() {
+        let bytes = b"\x89PNG\r\n\x1a\n\0\xff\nPROFILE\n";
+        let mut wire = Vec::new();
+        Input::Png(bytes.to_vec()).write_to(&mut wire).unwrap();
+        Input::Line("NEXT-HOME off".into()).write_to(&mut wire).unwrap();
+        let mut input = io::BufReader::with_capacity(3, wire.as_slice());
+        assert!(matches!(Input::read_from(&mut input), Ok(Input::Png(got)) if got == bytes));
+        assert!(matches!(Input::read_from(&mut input), Ok(Input::Line(s)) if s == "NEXT-HOME off"));
+        assert!(Input::read_from(&mut input).is_err());
+        for invalid in [
+            "PASTE-PNG 0\n",
+            "PASTE-PNG 16777217\n",
+            "PASTE-PNG 8\n12345678",
+            "PASTE-PNG 16\nPROFILE\n",
+            "PASTE-PNG 22",
+        ] {
+            assert!(Input::read_from(invalid.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn test_session_never_uses_the_saved_key() {

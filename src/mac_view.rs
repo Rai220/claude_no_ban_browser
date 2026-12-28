@@ -2,8 +2,12 @@
 //! receives access to the profile picker, backend pipe or native access menu.
 mod access;
 mod display;
+mod paste;
+mod sound;
+pub(crate) use sound::check as mic_check;
 
 use crate::apps::WINDOW;
+use crate::mac_session::Input;
 use access::Access;
 use display::Display;
 use muda::{Menu, MenuItem, PredefinedMenuItem as P, Submenu};
@@ -11,7 +15,8 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
 use objc2_foundation::{NSString, NSUserDefaults};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use sound::SoundMenu;
+use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -29,6 +34,8 @@ const INVALID: &str = "Не удалось прочитать настройки
 enum Event {
     Ready,
     Menu(String),
+    MicrophonePermission(u64, Option<crate::mac_audio::MicGrant>),
+    MicLevel(u64, Option<u16>),
     Select(String),
     Line(String, Instant),
     Captured(String, Option<Vec<u8>>),
@@ -181,7 +188,7 @@ fn oauth(args: &str, profile: &str, sent: Instant) -> Option<String> {
     Some(format!("ANSWER {id} {answer}"))
 }
 
-fn menu(access: &Access) -> muda::Result<Menu> {
+fn menu(access: &Access, sound: &SoundMenu) -> muda::Result<Menu> {
     let close = MenuItem::with_id("close", "Закрыть окно", true, "CmdOrCtrl+W".parse().ok());
     let quit = MenuItem::with_id(
         "quit",
@@ -219,13 +226,14 @@ fn menu(access: &Access) -> muda::Result<Menu> {
         ],
     )?;
     let window = Submenu::with_items("Окно", true, &[&close, &P::minimize(None), &P::fullscreen(None)])?;
-    Menu::with_items(&[&app, &edit, &login, &access.menu()?, &window])
+    Menu::with_items(&[&app, &edit, &login, &sound.menu()?, &access.menu()?, &window])
 }
 
-fn backend(args: &[String], events: Events) -> Result<mpsc::Sender<String>, String> {
+fn backend(args: &[String], events: Events, scale: u8) -> Result<mpsc::SyncSender<Input>, String> {
     let mut child = crate::self_command()?
         .arg("--desktop-backend")
         .args(args)
+        .env("MINIBROWSER_DESKTOP_SCALE", scale.to_string())
         .current_dir(dirs::home_dir().ok_or(INVALID)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -234,10 +242,10 @@ fn backend(args: &[String], events: Events) -> Result<mpsc::Sender<String>, Stri
         .map_err(|_| BROKEN)?;
     let mut input = child.stdin.take().ok_or(BROKEN)?;
     let output = child.stdout.take().ok_or(BROKEN)?;
-    let (send, lines) = mpsc::channel::<String>();
+    let (send, lines) = mpsc::sync_channel::<Input>(16);
     std::thread::spawn(move || {
         for command in lines {
-            if writeln!(input, "{command}").is_err() {
+            if command.write_to(&mut input).is_err() {
                 break;
             }
         }
@@ -256,12 +264,14 @@ fn backend(args: &[String], events: Events) -> Result<mpsc::Sender<String>, Stri
 
 struct App {
     window: Window,
+    scale: u8,
     picker: WebView,
     display: Option<Display>,
     events: Events,
-    input: Option<mpsc::Sender<String>>,
+    input: Option<mpsc::SyncSender<Input>>,
     profile_rows: Vec<Row>,
     access: Access,
+    sound: SoundMenu,
 }
 
 impl App {
@@ -291,6 +301,7 @@ impl App {
                 self.access.profile = arg.to_owned();
             }
             "MAC-HOME" => self.access.home(arg),
+            "SPEAKERS" | "MIC" => self.sound.update(kind, arg, &self.events),
             "TOOLS" => self.access.tools(arg),
             "ASK" => return Ok(oauth(arg, &self.access.profile, sent)),
             "CONFIRM" => return Ok(self.access.confirm(arg, sent)),
@@ -308,7 +319,7 @@ impl App {
                 self.window.set_focus();
             }
             "URL" if self.display.is_none() => {
-                self.display = Some(Display::new(&self.window, self.events.clone(), arg)?);
+                self.display = Some(Display::new(&self.window, self.events.clone(), arg, self.scale)?);
                 let events = self.events.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_secs(30));
@@ -320,18 +331,26 @@ impl App {
         Ok(None)
     }
 
-    fn menu(&mut self, id: &str) -> Option<String> {
+    fn menu(&mut self, id: &str) -> Option<Input> {
         match id {
-            "open" if self.display.as_ref().is_some_and(|d| d.ready) => return Some("PROFILE".into()),
+            "open" if self.display.as_ref().is_some_and(|d| d.ready) => {
+                return Some(Input::Line("PROFILE".into()));
+            }
+            "speaker" | "microphone" if self.display.as_ref().is_some_and(|d| d.ready) => {
+                return self.sound.action(id);
+            }
             "help" => message(
                 "Нажмите Continue with Google в Claude Desktop и подтвердите «Открыть в minibrowser». Проверьте аккаунт и подтвердите возврат в приложение.\n\nДля входа по почте откройте ссылку из письма в выбранном профиле minibrowser и введите полученный код в Claude Desktop.",
             ),
             s if s.len() == 1 => {
                 if let Some(display) = &self.display {
-                    display.shortcut(s);
+                    match display.shortcut(s) {
+                        Ok(png) => return png.map(Input::Png),
+                        Err(error) => message(error),
+                    }
                 }
             }
-            _ => return self.access.action(id),
+            _ => return self.access.action(id).map(Input::Line),
         }
         None
     }
@@ -341,9 +360,19 @@ impl App {
             Event::Ready => None,
             Event::Menu(id) if id == "quit" || id == "close" => return Ok(false),
             Event::Menu(id) => self.menu(&id),
-            Event::Line(line, _) if line == "EXIT" => return Ok(false),
-            Event::Line(line, sent) => self.line(&line, sent)?,
-            Event::Captured(id, frame) => self.access.preview(&id, frame),
+            Event::MicrophonePermission(id, grant) => {
+                if let Some(tx) = self.input.as_ref() {
+                    self.sound.permission(id, grant, tx, &self.events);
+                }
+                None
+            }
+            Event::MicLevel(id, peak) => {
+                self.sound.level(id, peak);
+                None
+            }
+            Event::Line(line, _) if matches!(line.as_str(), "EXIT" | "WINDOW-CLOSED") => return Ok(false),
+            Event::Line(line, sent) => self.line(&line, sent)?.map(Input::Line),
+            Event::Captured(id, frame) => self.access.preview(&id, frame).map(Input::Line),
             Event::Select(raw) if self.display.is_none() && !self.profile_rows.is_empty() => {
                 let (command, id) = selected(&self.profile_rows, &raw).ok_or(INVALID)?;
                 self.profile_rows.clear();
@@ -352,7 +381,7 @@ impl App {
                     NSUserDefaults::standardUserDefaults()
                         .setObject_forKey(Some(&NSString::from_str(&id)), &NSString::from_str("LastProfile"));
                 }
-                Some(command)
+                Some(Input::Line(command))
             }
             Event::Select(_) => None,
             Event::Filtered => {
@@ -377,7 +406,8 @@ impl App {
                 .send(command)
                 .map_err(|_| BROKEN)?;
         }
-        self.window.set_title(&self.access.title());
+        self.window
+            .set_title(&format!("{}{}", self.access.title(), self.sound.title()));
         Ok(true)
     }
 
@@ -400,7 +430,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<Event>::with_user_event().build();
     let events = event_loop.create_proxy();
     let access = Access::new();
-    let menu = menu(&access).map_err(|_| "Не удалось создать меню Claude Desktop.")?;
+    let sound = SoundMenu::new();
+    let menu = menu(&access, &sound).map_err(|_| "Не удалось создать меню Claude Desktop.")?;
     menu.init_for_nsapp();
     let commands = events.clone();
     muda::MenuEvent::set_event_handler(Some(Arc::new(move |ev: muda::MenuEvent| {
@@ -440,11 +471,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         })
         .build_as_child(&window)
         .map_err(|_| "Не удалось открыть выбор профиля.")?;
+    // GTK and Electron fix their scale at startup. Keep a 2x backing store
+    // even when moving between a Retina display and an external 1x screen.
+    let scale = if window.available_monitors().any(|m| m.scale_factor() > 1.) {
+        2
+    } else {
+        1
+    };
     let mut app = App {
         window,
+        scale,
         picker,
         events,
         access,
+        sound,
         display: None,
         input: None,
         profile_rows: Vec::new(),
@@ -460,11 +500,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         *control = ControlFlow::Wait;
         let result = match event {
-            TaoEvent::UserEvent(Event::Ready) if app.input.is_none() => backend(&args, app.events.clone())
-                .map(|tx| {
+            TaoEvent::UserEvent(Event::Ready) if app.input.is_none() => {
+                backend(&args, app.events.clone(), app.scale).map(|tx| {
                     app.input = Some(tx);
                     true
-                }),
+                })
+            }
             TaoEvent::UserEvent(event) => app.event(event),
             TaoEvent::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -482,6 +523,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if !matches!(result, Ok(true)) {
             // EOF is the backend lifetime signal. Never block AppKit on cleanup.
             closing = true;
+            app.sound.stop();
             app.input.take();
             app.access.tools("off");
             app.display.take();

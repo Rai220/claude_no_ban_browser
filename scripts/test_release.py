@@ -91,12 +91,14 @@ class ReleaseTests(unittest.TestCase):
         app = self.root / 'minibrowser.app'
         version = release.version()
         expected = []
-        for bundle, exe in [(app, 'minibrowser'), (app / 'Contents/Helpers/Claude Desktop — Окно.app', 'ClaudeUS')]:
+        for bundle, exe in [(app, 'minibrowser'), (app / 'Contents/Helpers/Claude Desktop.app', 'ClaudeUS')]:
             binary = bundle / 'Contents/MacOS' / exe
             binary.parent.mkdir(parents=True)
             binary.touch()
             info = {'CFBundleExecutable': exe, 'CFBundleShortVersionString': version,
                     'CFBundleVersion': version}
+            if exe == 'ClaudeUS':
+                info['NSMicrophoneUsageDescription'] = 'Voice input in Desktop'
             (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
             expected.extend([call('lipo', binary, '-verify_arch', 'arm64'),
                              call('lipo', binary, '-verify_arch', 'x86_64'),
