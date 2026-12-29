@@ -151,15 +151,17 @@ fn publish(dir: &Path, name: &str, content: &str) -> Result<PathBuf> {
 // Opt-in only. Add a fixed, idempotent zsh line at the end of PATH;
 // do not edit startup files referenced by symlinks or evaluate their contents.
 fn add_to_zsh(rc: &Path) -> std::io::Result<()> {
-    const LINE: &str =
-        r#"case ":${PATH}:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac"#;
-    let mut f = fs::OpenOptions::new()
+    let f = fs::OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .mode(0o600)
         .open(rc)?;
+    update_zsh_file(f)
+}
+
+fn update_zsh_file(mut f: fs::File) -> std::io::Result<()> {
     let m = f.metadata()?;
     if !m.is_file()
         || m.uid() != unsafe { libc::geteuid() }
@@ -170,8 +172,17 @@ fn add_to_zsh(rc: &Path) -> std::io::Result<()> {
     {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
+    // A concurrent fork can retain a copy of the locked descriptor until
+    // exec. Release our lock explicitly on both success and write failure.
+    let result = append_path_if_missing(&mut f);
+    result.and(crate::flock::unlock(&f))
+}
+
+fn append_path_if_missing(f: &mut fs::File) -> std::io::Result<()> {
+    const LINE: &str =
+        r#"case ":${PATH}:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac"#;
     let mut data = String::new();
-    (&mut f).take(2 * 1024 * 1024 + 1).read_to_string(&mut data)?;
+    f.take(2 * 1024 * 1024 + 1).read_to_string(&mut data)?;
     if !data.lines().any(|line| line.trim() == LINE) {
         f.write_all(format!("\n# minibrowser\n{LINE}\n").as_bytes())?;
         f.sync_all()?;
@@ -219,6 +230,41 @@ pub fn create_from_args(args: &[String]) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zsh_lock_is_released_even_if_a_child_inherits_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join(".zshrc");
+        let file = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .open(&rc)
+            .unwrap();
+        // A duplicate shares the open file description, just like a child
+        // process between fork and exec. No scheduler timing is required.
+        let inherited = file.try_clone().unwrap();
+        update_zsh_file(file).unwrap();
+        let contents = fs::read(&rc).unwrap();
+        add_to_zsh(&rc).unwrap();
+        assert_eq!(fs::read(&rc).unwrap(), contents);
+        drop(inherited);
+    }
+
+    #[test]
+    fn zsh_update_respects_a_competing_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join(".zshrc");
+        let mut writer = fs::File::create(&rc).unwrap();
+        writer.write_all(b"# initial").unwrap();
+        assert!(crate::flock::try_exclusive(&writer).unwrap());
+        assert!(add_to_zsh(&rc).is_err());
+        assert_eq!(fs::read(&rc).unwrap(), b"# initial");
+        crate::flock::unlock(&writer).unwrap();
+        add_to_zsh(&rc).unwrap();
+    }
+
     #[test]
     fn path_change_is_append_only_and_idempotent() {
         let dir = tempfile::tempdir().unwrap();
