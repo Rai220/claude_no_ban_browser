@@ -240,7 +240,7 @@
         <details id="reportDetails">
           <summary>Журнал установки</summary>
           <textarea id="appsLog" rows="8" spellcheck="false" readonly aria-label="Диагностика установки"></textarea>
-          <small class="mut">В отчёт входят версии программ, этапы и коды ошибок. Перед отправкой просмотрите текст.</small>
+          <small class="mut">В отчёте видны этапы, коды и распознанные фрагменты ошибок. Перед отправкой просмотрите текст.</small>
         </details>
       </div>
       <div class="mut appsFoot">
@@ -430,6 +430,7 @@ function downloadMeter(s) {
   if (known) $("appsProgress").value = percent;
   else $("appsProgress").removeAttribute("value");
   $("appsBytes").textContent = known ? percent + "% · " + size(current) + " из " + size(total) + " МиБ"
+    : valid && current && current < 104858 ? "Получено " + Math.ceil(current / 1024) + " КиБ"
     : valid && current ? "Получено " + size(current) + " МиБ" : "";
 }
 

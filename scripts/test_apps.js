@@ -93,6 +93,9 @@ function test() {
   assert.equal(nodes.appsProgress.value, 25);
   assert.equal(nodes.appsBadge.textContent, "25%");
   assert.match(nodes.appsBytes.textContent, /25% · 25 из 100 МиБ/);
+  status({busy: "desktop", downloaded: 4096, total: null, message: "Подготовка образа машины Podman через SSH…"});
+  assert.match(nodes.appsBytes.textContent, /4 КиБ/);
+  assert.equal(nodes.appsProgress.value, undefined);
   status({busy: "desktop", downloaded: 16777216, total: null});
   assert.equal(nodes.appsProgress.value, undefined);
   assert.equal(nodes.appsBadge.textContent, "");
@@ -148,6 +151,10 @@ function test() {
   expect({cmd: "appInstall", app: "desktop"});
 
   // Errors are rendered as text. Only fixed commands cross back.
+  const safeReport = "minibrowser\nstage=podman-init cause=network-timeout exit=125 received_bytes=4194304 detail=i/o timeout";
+  status({ready: false, error:true, message: "Время ожидания истекло", log:safeReport});
+  assert.equal(nodes.appsLog.value, safeReport);
+  assert.ok(!nodes.appsReport.hidden);
   const error = "<test>Нет Podman</test>";
   status({ready: false, error: true, message: error, log:"minibrowser\ncategory=timeout"});
   assert.equal(nodes.appsLog.value, "minibrowser\ncategory=timeout");

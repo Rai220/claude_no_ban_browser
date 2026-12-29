@@ -129,14 +129,20 @@ impl App {
         std::thread::spawn(move || {
             let notify = events.clone();
             let last = Mutex::new(String::new());
-            let progress: Reporter = Arc::new(move |text, downloaded, total| {
+            let progress: Reporter = Arc::new(move |text, downloaded, total, note| {
                 let stage = category(text);
                 let mut old = last.lock().unwrap();
                 let step = match (downloaded, total) {
                     (Some(n), Some(t)) if t > 0 => format!("stage={stage} percent={}", n * 10 / t * 10),
+                    (Some(n), None) if stage == "podman" => {
+                        format!("stage=podman received_mib={}", n / (32 * 1024 * 1024) * 32)
+                    }
                     _ => format!("stage={stage}"),
                 };
-                let diagnostic = if step != *old {
+                let diagnostic = if let Some(note) = note {
+                    // Only the typed, allowlisted diagnostic is safe to copy.
+                    Some(note.as_str().to_owned())
+                } else if step != *old {
                     *old = step.clone();
                     Some(step)
                 } else {

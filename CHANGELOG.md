@@ -1,5 +1,15 @@
 # История изменений
 
+## v1.1.1
+
+**[Скачать для macOS 14+ · Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.1.1/minibrowser-1.1.1-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.1.1/minibrowser-1.1.1-macos-universal.zip.sha256)
+
+- При создании машины Podman панель показывает объём данных, полученных через SSH. Если активное соединение две минуты не передаёт данные, установка останавливается с сообщением о тайм-ауте.
+- При установке зависимостей и создании машины Podman песочница macOS разрешает установщикам исходящие подключения только к локальному прокси выбранного SSH-профиля. При потере SSH прямого переключения нет.
+- В диагностике видны этап, код завершения, объём передачи и распознанные фрагменты ошибки. Потеря SSH, тайм-аут, нехватка места и ошибки виртуализации отображаются отдельно. Неизвестная ошибка получает код `unknown`.
+
+**При обновлении с 1.1.0** закройте приложения и замените `minibrowser.app`. В прежнем SSH-профиле выберите **Приложения → Claude Desktop → Установить…**. Существующую машину Podman и данные профиля удалять не нужно. Если установка прервётся, нажмите **Скопировать диагностику** и проверьте текст перед отправкой.
+
 ## v1.1.0
 
 **[Скачать для macOS 14+ · Apple Silicon и Intel](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.1.0/minibrowser-1.1.0-macos-universal.zip)** · [SHA-256](https://github.com/Rai220/claude_no_ban_browser/releases/download/v1.1.0/minibrowser-1.1.0-macos-universal.zip.sha256)

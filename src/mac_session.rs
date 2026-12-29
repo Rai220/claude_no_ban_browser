@@ -638,7 +638,7 @@ fn backend(args: &[String], test: bool, ctrl: &Control) -> Result<()> {
     }
     let ctx = Arc::new(Context::desktop_session(
         profile,
-        Arc::new(|message, bytes, total| {
+        Arc::new(|message, bytes, total, _| {
             let suffix = match (bytes, total) {
                 (Some(n), Some(t)) if t != 0 => format!(
                     " · {}% · {:.1} из {:.1} МиБ",

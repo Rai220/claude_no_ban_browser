@@ -14,7 +14,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 pub type Result<T> = std::result::Result<T, String>;
-pub type Reporter = Arc<dyn Fn(&str, Option<u64>, Option<u64>) + Send + Sync>;
+pub type Reporter =
+    Arc<dyn Fn(&str, Option<u64>, Option<u64>, Option<&crate::mac_setup::Diagnostic>) + Send + Sync>;
 const CMD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 pub(crate) const VM: &str = "podman-machine-default";
 const OFFLINE: &str = "Нет подтверждённого SSH-соединения. Прямой выход заблокирован.";
@@ -122,7 +123,7 @@ impl Machine {
         Ok(cmd)
     }
 
-    fn start() -> Result<Self> {
+    fn start(ctx: &Context) -> Result<Self> {
         let bin = podman_bin().ok_or("Установите Podman для macOS.")?;
         let mut machine = machine_info(&bin)?;
         if machine["State"] == "stopped" {
@@ -132,7 +133,7 @@ impl Machine {
                 .output()
                 .map_err(|_| "Не удалось запустить Podman.")?;
             if !r.status.success() {
-                return Err("Не удалось запустить Podman.".into());
+                return Err(crate::mac_setup::start_error(ctx, &r));
             }
             machine = machine_info(&bin)?;
         }
@@ -269,7 +270,7 @@ impl Context {
             crate::mac_setup::ensure(&ctx, crate::mac_setup::Target::Desktop)?;
         }
         ctx.status("Проверяю Podman…");
-        ctx.machine = Some(Arc::new(Machine::start()?));
+        ctx.machine = Some(Arc::new(Machine::start(&ctx)?));
         Ok(ctx)
     }
 
@@ -340,7 +341,10 @@ impl Context {
             .to_string())
     }
     pub fn status(&self, message: &str) {
-        (self.reporter)(message, None, None);
+        (self.reporter)(message, None, None, None);
+    }
+    pub(crate) fn setup_report(&self, message: &str, note: &crate::mac_setup::Diagnostic) {
+        (self.reporter)(message, None, None, Some(note));
     }
     pub fn progress(&self, label: &str, current: u64, total: Option<u64>) {
         if label.is_empty() {
@@ -356,7 +360,7 @@ impl Context {
             return;
         }
         *last = Some((label.to_owned(), Instant::now()));
-        (self.reporter)(label, Some(current), total);
+        (self.reporter)(label, Some(current), total, None);
     }
     pub fn build(&self, dir: &Path, tag: &str) -> Result<()> {
         self.check()?;
@@ -691,10 +695,16 @@ pub fn handle(args: &[String]) -> Option<Result<i32>> {
 }
 
 pub fn terminal_reporter() -> Reporter {
-    Arc::new(|label, n, total| match (n, total) {
+    Arc::new(|label, n, total, note| match (n, total) {
         (Some(n), Some(t)) if t != 0 => eprint!("\r{label} · {}%    ", n * 100 / t),
         (Some(n), _) => eprint!("\r{label} · {:.1} МиБ    ", n as f64 / 1048576.),
-        _ => eprintln!("\n{label}"),
+        _ => {
+            if let Some(note) = note {
+                eprintln!("\n{}", note.as_str());
+            } else {
+                eprintln!("\n{label}");
+            }
+        }
     })
 }
 

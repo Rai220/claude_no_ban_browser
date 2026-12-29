@@ -1,7 +1,11 @@
 //! Provision missing Mac prerequisites only on a confirmed install. No shell
 //! profile edits, private downloads outside SSH, VM replacement, or sudo here.
+mod command;
+mod diagnostic;
 use crate::apps::{self, Context, Result, VM};
 use crate::mac_cli::proxy::Proxy;
+use diagnostic::Step;
+pub(crate) use diagnostic::{Diagnostic, start_error};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -89,6 +93,7 @@ fn bootstrap(ctx: &Context, proxy: &Proxy) -> Result<PathBuf> {
     ctx.download(BOOTSTRAP, &install, Some(SHA), Some(35663), "Homebrew")?;
     // The user interacts with Homebrew directly in Terminal. No password or
     // terminal output is sent back to minibrowser. The port is a local u16.
+    fs::write(tmp.path().join("network.sb"), proxy.installer_policy()).map_err(|_| BREW_ERROR)?;
     let command = tmp.path().join("Homebrew.command");
     let script = format!(
         r#"#!/bin/sh
@@ -98,7 +103,7 @@ trap 'printf "cancelled" > result' HUP INT TERM
 /usr/bin/env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SHELL=/bin/bash TERM="${{TERM:-xterm}}" \
     PATH=/usr/bin:/bin:/usr/sbin:/sbin TMPDIR="${{TMPDIR:-/tmp}}" INTERACTIVE=1 \
     HOMEBREW_NO_ANALYTICS=1 HTTPS_PROXY={0} https_proxy={0} HTTP_PROXY={0} http_proxy={0} \
-    /bin/bash ./install.sh
+    /usr/bin/sandbox-exec -f ./network.sb /bin/bash ./install.sh
 rc=$?
 printf "%d" "$rc" > result
 exit "$rc"
@@ -132,30 +137,6 @@ exit "$rc"
     Err(BREW_ERROR.into())
 }
 
-fn execute(ctx: &Context, proxy: &Proxy, program: &Path, args: &[&str], err: &str) -> Result<()> {
-    ctx.check()?;
-    let mut command = Command::new(program);
-    let url = proxy.address();
-    apps::quiet(&mut command);
-    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-        command.env(key, &url);
-    }
-    command
-        .args(args)
-        .env("HOMEBREW_NO_ANALYTICS", "1")
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if !command.status().is_ok_and(|s| s.success()) {
-        return Err(err.to_owned());
-    }
-    ctx.check()
-}
-
 pub fn ensure(ctx: &Context, target: Target) -> Result<()> {
     let needed = packages(target);
     if needed.is_empty() && (target == Target::Cli || !needs_desktop()?) {
@@ -163,24 +144,17 @@ pub fn ensure(ctx: &Context, target: Target) -> Result<()> {
     }
     let _lock = apps::lock(&crate::profile::base_dir().join("setup.lock"))?;
     ctx.check()?;
-    let proxy = Proxy::start(Arc::new(ctx.clone()))?;
     let needed = packages(target);
     if !needed.is_empty() {
         let bin = match brew() {
             Some(path) => path,
-            None => bootstrap(ctx, &proxy)?,
+            None => bootstrap(ctx, &Proxy::start(Arc::new(ctx.clone()))?)?,
         };
         let label = needed.join(" ");
         ctx.status(&format!("Homebrew устанавливает {label}…"));
         let mut args = vec!["install"];
         args.extend(needed);
-        execute(
-            ctx,
-            &proxy,
-            &bin,
-            &args,
-            &format!("Homebrew не установил {label}. Проверьте доступ к сети и свободное место."),
-        )?;
+        command::execute(ctx, &bin, &args, Step::Packages)?;
         if !packages(target).is_empty() {
             return Err(format!("После установки не удалось найти {label}."));
         }
@@ -189,9 +163,8 @@ pub fn ensure(ctx: &Context, target: Target) -> Result<()> {
         let bin = apps::podman_bin().ok_or(MACHINE_ERROR)?;
         if !machine_exists(&bin)? {
             ctx.status("Создаю локальную машину Podman без прав root…");
-            execute(
+            command::execute(
                 ctx,
-                &proxy,
                 &bin,
                 &[
                     "machine",
@@ -200,7 +173,7 @@ pub fn ensure(ctx: &Context, target: Target) -> Result<()> {
                     "--update-connection=false",
                     VM,
                 ],
-                "Не удалось создать машину Podman. Проверьте свободное место и поддержку виртуализации.",
+                Step::Init,
             )?;
         }
         apps::machine_info(&bin)?;

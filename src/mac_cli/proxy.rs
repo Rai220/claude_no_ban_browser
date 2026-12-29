@@ -8,13 +8,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::Duration;
 
 const DENIED: &str = "Не удалось запустить сетевую песочницу macOS. Прямой запуск запрещён.";
-const RELAY: &str = "Не удалось открыть локальный прокси Claude Code.";
+const RELAY: &str = "Не удалось открыть локальный прокси SSH-профиля.";
 const LIMIT: u64 = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -35,7 +35,37 @@ fn request(reader: &mut impl BufRead) -> io::Result<(String, u16)> {
     }
 }
 
-fn copy(mut input: impl Read, mut output: &TcpStream, route: &TunnelStream<'_>, stop: &AtomicBool) {
+// One instance per listener. Only count ciphertext delivered to the local
+// process. Do not collect destination names, headers or request contents.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    received: AtomicU64,
+    active: AtomicU64,
+    failed: AtomicU64,
+    timeout: AtomicBool,
+}
+impl Traffic {
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+    pub fn active(&self) -> bool {
+        self.active.load(Ordering::Relaxed) > 0
+    }
+    pub fn failures(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+    pub fn timed_out(&self) -> bool {
+        self.timeout.load(Ordering::Relaxed)
+    }
+}
+
+fn copy(
+    mut input: impl Read,
+    mut output: &TcpStream,
+    route: &TunnelStream<'_>,
+    stop: &AtomicBool,
+    count: Option<&AtomicU64>,
+) {
     let mut data = [0; 32768];
     while !stop.load(Ordering::Acquire) && route.check().is_ok() {
         match input.read(&mut data) {
@@ -46,6 +76,9 @@ fn copy(mut input: impl Read, mut output: &TcpStream, route: &TunnelStream<'_>, 
                     || output.write_all(&data[..n]).is_err()
                 {
                     break;
+                }
+                if let Some(bytes) = count {
+                    bytes.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
             Err(e)
@@ -59,12 +92,18 @@ fn copy(mut input: impl Read, mut output: &TcpStream, route: &TunnelStream<'_>, 
     let _ = output.shutdown(Shutdown::Both);
 }
 
-fn handle(mut socket: TcpStream, ctx: &Context, stop: &AtomicBool) -> io::Result<()> {
+fn handle(mut socket: TcpStream, ctx: &Context, stop: &AtomicBool, traffic: &Traffic) -> io::Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     let mut input = BufReader::new(socket.try_clone()?);
     let route = request(&mut input).and_then(|(host, port)| TunnelStream::open(ctx, &host, port));
+    if let Err(e) = &route {
+        traffic.failed.fetch_add(1, Ordering::Relaxed);
+        if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+            traffic.timeout.store(true, Ordering::Relaxed);
+        }
+    }
     let Ok(route) = route else {
         return socket.write_all(b"HTTP/1.1 502 Tunnel unavailable\r\nConnection: close\r\n\r\n");
     };
@@ -74,15 +113,18 @@ fn handle(mut socket: TcpStream, ctx: &Context, stop: &AtomicBool) -> io::Result
     }
     route.check()?;
     socket.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+    traffic.active.fetch_add(1, Ordering::Relaxed);
     thread::scope(|scope| {
-        scope.spawn(|| copy(input, &route.socket, &route, stop));
-        copy(&route.socket, &socket, &route, stop);
+        scope.spawn(|| copy(input, &route.socket, &route, stop, None));
+        copy(&route.socket, &socket, &route, stop, Some(&traffic.received));
     });
+    traffic.active.fetch_sub(1, Ordering::Relaxed);
     Ok(())
 }
 
 pub struct Proxy {
     port: u16,
+    pub(crate) traffic: Arc<Traffic>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -94,6 +136,8 @@ impl Proxy {
         let port = listener.local_addr().map_err(|_| RELAY)?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let closed = stop.clone();
+        let traffic = Arc::new(Traffic::default());
+        let stats = traffic.clone();
         let worker = thread::Builder::new()
             .spawn(move || {
                 let mut handlers = Vec::<thread::JoinHandle<()>>::new();
@@ -104,9 +148,9 @@ impl Proxy {
                             if !addr.ip().is_loopback() || handlers.len() >= 128 {
                                 continue;
                             }
-                            let (ctx, flag) = (ctx.clone(), closed.clone());
+                            let (ctx, flag, meter) = (ctx.clone(), closed.clone(), stats.clone());
                             if let Ok(h) = thread::Builder::new().spawn(move || {
-                                let _ = handle(socket, &ctx, &flag);
+                                let _ = handle(socket, &ctx, &flag, &meter);
                             }) {
                                 handlers.push(h);
                             }
@@ -122,6 +166,7 @@ impl Proxy {
             .map_err(|_| RELAY)?;
         Ok(Self {
             port,
+            traffic,
             stop,
             worker: Some(worker),
         })
@@ -129,6 +174,41 @@ impl Proxy {
 
     pub(crate) fn address(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn network_policy(&self) -> String {
+        format!(
+            r#"(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:*"))
+(allow network-outbound (remote tcp "localhost:{}"))
+(deny appleevent-send)
+(deny mach-lookup (global-name "com.apple.mDNSResponder")
+                  (global-name "com.apple.dnssd.service")
+                  (global-name "com.apple.system.DirectoryService.libinfo_v1")
+                  (global-name "com.apple.coreservices.launchservicesd")
+                  (global-name "com.apple.lsd.mapdb")
+                  (global-name "com.apple.nsurlsessiond"))
+(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl"))
+"#,
+            self.port
+        )
+    }
+
+    // Podman reserves a local port during machine init. This does not grant
+    // connections to anything other than this launcher's own CONNECT listener.
+    pub(crate) fn installer_policy(&self) -> String {
+        let mut policy = self.network_policy();
+        policy.push_str(r#"(allow network-inbound (local tcp "localhost:*"))"#);
+        policy
+    }
+
+    pub(crate) fn installer(&self, program: &Path) -> Command {
+        let policy = self.installer_policy();
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command.args(["-p", &policy]).arg(program);
+        command
     }
 
     pub fn sandbox(&self, config: &Path, zone: &str, login: bool, local_ports: &[u16]) -> Result<Command> {
@@ -147,25 +227,12 @@ impl Proxy {
         login: bool,
         local_ports: &[u16],
     ) -> Command {
-        let mut policy = format!(
-            r#"(version 1)
-(allow default)
-(deny file-read* file-write* (literal (param "USER_JSON"))
+        let mut policy = self.network_policy();
+        policy.push_str(
+            r#"(deny file-read* file-write* (literal (param "USER_JSON"))
                              (subpath (param "USER_CONFIG"))
                              (subpath (param "USER_DESKTOP")))
-(deny network*)
-(allow network-bind (local ip "localhost:*"))
-(allow network-outbound (remote tcp "localhost:{}"))
-(deny appleevent-send)
-(deny mach-lookup (global-name "com.apple.mDNSResponder")
-                  (global-name "com.apple.dnssd.service")
-                  (global-name "com.apple.system.DirectoryService.libinfo_v1")
-                  (global-name "com.apple.coreservices.launchservicesd")
-                  (global-name "com.apple.lsd.mapdb")
-                  (global-name "com.apple.nsurlsessiond"))
-(deny process-exec (literal "/usr/bin/open") (literal "/usr/bin/osascript") (literal "/bin/launchctl"))
 "#,
-            self.port
         );
         if login {
             policy.push_str("(allow network-inbound (local tcp \"localhost:*\"))\n");
@@ -341,9 +408,37 @@ mod tests {
     fn proxy(port: u16) -> Proxy {
         Proxy {
             port,
+            traffic: Arc::default(),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
+    }
+
+    #[test]
+    fn installer_process_and_children_only_reach_the_selected_proxy() {
+        let relay = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let other = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let proxy = proxy(relay.local_addr().unwrap().port());
+        let connect = |to: &TcpListener| {
+            proxy
+                .installer(Path::new("/bin/sh"))
+                .args([
+                    "-c",
+                    r#"/usr/bin/nc -z -w 2 127.0.0.1 "$1" && exit 0
+exit 1"#,
+                    "--",
+                    &to.local_addr().unwrap().port().to_string(),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(connect(&relay));
+        assert!(!connect(&other));
+        let mut command = proxy.installer(Path::new("/usr/bin/true"));
+        assert_eq!(command.get_program(), "/usr/bin/sandbox-exec");
+        assert!(command.status().unwrap().success());
     }
 
     #[test]
