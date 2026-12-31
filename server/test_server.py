@@ -20,17 +20,58 @@ class KitTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform in ('linux', 'darwin') and shutil.which('bash'), 'requires bash')
     def test_bootstrap_is_explicit(self):
         source = (HERE / 'setup.sh').read_text(encoding='utf8')
-        # Exercise only the bootstrap branch and intercept package/service commands.
-        fragment = 'if (( bootstrap )); then' + source.split('if (( bootstrap )); then', 1)[1].split('\nfi\n', 1)[0] + '\nfi'
-        fragment = fragment.replace('! -x /usr/sbin/sshd', '1 == 1')
-        stub = 'apt-get() { echo "apt-get $*"; }\nsystemctl() { echo "systemctl $*"; }\n'
-        for flag in ('0', '1'):
-            out = sp.check_output(['bash', '-c', stub + 'bootstrap=' + flag + '\n' + fragment], text=True)
-            if flag == '0':
-                self.assertEqual(out, '')
-            else:
-                self.assertIn('openssh-server', out)
-                self.assertIn('systemctl enable --now ssh.service', out)
+        fragment = source.split('. /etc/os-release', 1)[1].split('[[ -f $config', 1)[0]
+        stub = """set -eu
+fail() { exit 1; }
+apt-get() { echo "apt-get $*"; }
+dnf() { echo "dnf $*"; }
+systemctl() { echo "systemctl $*"; }
+"""
+        for distro in ('almalinux', 'ubuntu', 'debian', 'unknown'):
+            for flag in (0, 1):
+                for missing in (0, 1):
+                    script = fragment.replace('! -x /usr/sbin/sshd', f'{missing} == 1')
+                    args = f'ID={distro} VERSION_ID=9.9 bootstrap={flag}'
+                    result = sp.run(['bash', '-c', stub + args + '\n' + script +
+                                     '\necho "$service"'], text=True, capture_output=True)
+                    if distro == 'unknown':
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(result.stdout, '')
+                        continue
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    alma = distro == 'almalinux'
+                    service = 'sshd.service' if alma else 'ssh.service'
+                    lines = result.stdout.splitlines()
+                    self.assertEqual(lines.pop(), service)
+                    if flag:
+                        self.assertEqual(lines.pop(), 'systemctl enable --now ' + service)
+                    if flag and missing:
+                        self.assertTrue(lines[-1].startswith('dnf ' if alma else 'apt-get '))
+                        self.assertIn('openssh-server', lines[-1])
+                    else:
+                        self.assertEqual(lines, [])
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires bash')
+    def test_reload_failure_restores_original(self):
+        source = (HERE / 'setup.sh').read_text(encoding='utf8')
+        rollback = source[source.index('if ! systemctl reload'):].split('\nfi\n', 1)[0] + '\nfi'
+        # BSD mv lacks GNU -T. Both destinations here are regular files.
+        rollback = rollback.replace('mv -T', 'mv')
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'backup').write_text('original')
+            (folder / 'config').write_text('candidate')
+            stub = """set -eu
+service=sshd.service work=. config=config backup=backup
+systemctl() { echo "$* $(cat config)"; test "$(cat config)" = original; }
+fail() { exit 1; }
+"""
+            result = sp.run(['bash', '-c', stub + rollback], cwd=tmp,
+                            text=True, capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout.splitlines(),
+                             ['reload sshd.service candidate', 'reload sshd.service original'])
+            self.assertEqual((folder / 'config').read_text(), 'original')
 
     @unittest.skipUnless(Path('/usr/sbin/sshd').is_file() and shutil.which('ssh-keygen'), 'requires sshd')
     def test_sshd_policy_on_temporary_config(self):

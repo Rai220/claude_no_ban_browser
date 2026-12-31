@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Debian 12+ / Ubuntu 22.04+ with systemd. Use --bootstrap only in the console of a new VM.
+# Debian 12+ / Ubuntu 22.04+ / AlmaLinux 9 with systemd. Use --bootstrap only in the console of a new VM.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
@@ -13,16 +13,29 @@ config=/etc/ssh/sshd_config
 keys=/etc/ssh/mb-tunnel.keys
 user=mb-tunnel
 backup=
+
+. /etc/os-release
+case "$ID" in
+    debian|ubuntu) service=ssh.service ;;
+    almalinux)
+        [[ ${VERSION_ID%%.*} == 9 ]] || fail "Expected AlmaLinux 9"
+        service=sshd.service ;;
+    *) fail "Unsupported distribution: $ID" ;;
+esac
 if (( bootstrap )); then
     # Only for an empty VM with inbound SSH already limited by its firewall.
     if [[ ! -x /usr/sbin/sshd ]]; then
-        apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server
+        if [[ $ID == almalinux ]]; then
+            dnf install -y openssh-server openssh-clients diffutils
+        else
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server
+        fi
     fi
-    systemctl enable --now ssh.service
+    systemctl enable --now "$service"
 fi
 [[ -f $config && ! -L $config && -x /usr/sbin/nologin ]] || fail "Check the OpenSSH installation"
-systemctl is-active --quiet ssh.service || fail "Start ssh.service first and verify admin access"
+systemctl is-active --quiet "$service" || fail "Start $service first and verify admin access"
 exec 9>/run/lock/minibrowser-ssh.lock
 flock -n 9 || fail "Another installation is running"
 work=$(mktemp -d /etc/ssh/.mb-setup.XXXXXXXX)
@@ -86,19 +99,28 @@ while read -r option value; do
         fail "Existing SSH policy conflicts with $option"
 done < "$work/policy"
 grep -Fqix 'disableforwarding no' "$work/effective" || fail "Forwarding disabled"
-grep -Fqix 'usepam yes' "$work/effective" || fail "Expected Debian/Ubuntu default UsePAM yes"
+grep -Fqix 'usepam yes' "$work/effective" || fail "Expected UsePAM yes"
+
+awk '$1 == "pubkeyacceptedalgorithms" && ("," $2 ",") ~ /,ssh-ed25519,/ {ok=1} END {exit !ok}' "$work/effective" ||
+    fail "SSH policy does not allow Ed25519 keys"
+
+# Match the destination labels before atomic moves, including rollback.
+if [[ -e /sys/fs/selinux/enforce ]]; then
+    chcon --reference="$config" "$work/candidate"
+    chcon "$(matchpathcon -n "$keys")" "$work/keys"
+fi
 
 if ! cmp -s "$config" "$work/candidate"; then
     backup=$(mktemp /etc/ssh/sshd_config.before-minibrowser.XXXXXXXX)
-    cp -p "$config" "$backup"
+    cp -a "$config" "$backup"
     printf 'Original config saved to %s\n' "$backup"
     mv -T "$work/candidate" "$config"
 fi
-if ! systemctl reload ssh.service; then
+if ! systemctl reload "$service"; then
     if [[ -n ${backup:-} ]]; then
-        cp -p "$backup" "$work/original"
+        cp -a "$backup" "$work/original"
         mv -T "$work/original" "$config"
-        systemctl reload ssh.service || true
+        systemctl reload "$service" || true
     fi
     fail "SSH reload failed. Check the original configuration"
 fi
