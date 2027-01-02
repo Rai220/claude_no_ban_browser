@@ -24,14 +24,24 @@ case "$ID" in
 esac
 if (( bootstrap )); then
     # Only for an empty VM with inbound SSH already limited by its firewall.
+    packages=()
     if [[ ! -x /usr/sbin/sshd ]]; then
+        packages+=(openssh-server)
+        if [[ $ID == almalinux ]]; then packages+=(openssh-clients); fi
+    fi
+    # Minimal AlmaLinux images can ship sshd without cmp.
+    if ! command -v cmp >/dev/null; then packages+=(diffutils); fi
+    if (( ${#packages[@]} )); then
         if [[ $ID == almalinux ]]; then
-            dnf install -y openssh-server openssh-clients diffutils
+            dnf install -y "${packages[@]}"
         else
             apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
         fi
     fi
+fi
+command -v cmp >/dev/null || fail "Missing cmp. Install diffutils and retry"
+if (( bootstrap )); then
     systemctl enable --now "$service"
 fi
 [[ -f $config && ! -L $config && -x /usr/sbin/nologin ]] || fail "Check the OpenSSH installation"
@@ -110,7 +120,10 @@ if [[ -e /sys/fs/selinux/enforce ]]; then
     chcon "$(matchpathcon -n "$keys")" "$work/keys"
 fi
 
-if ! cmp -s "$config" "$work/candidate"; then
+cmp_status=0
+cmp -s "$config" "$work/candidate" || cmp_status=$?
+(( cmp_status <= 1 )) || fail "Cannot compare sshd_config with the proposed configuration"
+if (( cmp_status == 1 )); then
     backup=$(mktemp /etc/ssh/sshd_config.before-minibrowser.XXXXXXXX)
     cp -a "$config" "$backup"
     printf 'Original config saved to %s\n' "$backup"

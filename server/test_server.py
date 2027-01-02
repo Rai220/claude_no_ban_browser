@@ -12,6 +12,12 @@ sys.path.insert(0, str(HERE))
 import check
 
 
+def bootstrap_script(missing_sshd):
+    source = (HERE / 'setup.sh').read_text(encoding='utf8')
+    fragment = source.split('. /etc/os-release', 1)[1].split('[[ -f $config', 1)[0]
+    return fragment.replace('! -x /usr/sbin/sshd', f'{int(missing_sshd)} == 1')
+
+
 class KitTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform in ('linux', 'darwin') and shutil.which('bash'), 'requires bash')
     def test_setup_syntax(self):
@@ -19,10 +25,9 @@ class KitTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform in ('linux', 'darwin') and shutil.which('bash'), 'requires bash')
     def test_bootstrap_is_explicit(self):
-        source = (HERE / 'setup.sh').read_text(encoding='utf8')
-        fragment = source.split('. /etc/os-release', 1)[1].split('[[ -f $config', 1)[0]
         stub = """set -eu
 fail() { exit 1; }
+cmp() { :; }
 apt-get() { echo "apt-get $*"; }
 dnf() { echo "dnf $*"; }
 systemctl() { echo "systemctl $*"; }
@@ -30,7 +35,7 @@ systemctl() { echo "systemctl $*"; }
         for distro in ('almalinux', 'ubuntu', 'debian', 'unknown'):
             for flag in (0, 1):
                 for missing in (0, 1):
-                    script = fragment.replace('! -x /usr/sbin/sshd', f'{missing} == 1')
+                    script = bootstrap_script(missing)
                     args = f'ID={distro} VERSION_ID=9.9 bootstrap={flag}'
                     result = sp.run(['bash', '-c', stub + args + '\n' + script +
                                      '\necho "$service"'], text=True, capture_output=True)
@@ -50,6 +55,28 @@ systemctl() { echo "systemctl $*"; }
                         self.assertIn('openssh-server', lines[-1])
                     else:
                         self.assertEqual(lines, [])
+
+    @unittest.skipUnless(shutil.which('bash'), 'requires bash')
+    def test_almalinux_sshd_without_cmp(self):
+        # A minimal AlmaLinux VM may already run sshd without diffutils.
+        script = bootstrap_script(missing_sshd=False)
+        stub = """set -eu
+ID=almalinux VERSION_ID=9.9 PATH=/nonexistent
+fail() { echo "$*" >&2; exit 1; }
+dnf() { echo "dnf $*"; cmp() { :; }; }
+systemctl() { echo "systemctl $*"; }
+"""
+        manual = sp.run(['bash', '-c', stub + 'bootstrap=0\n' + script],
+                        capture_output=True, text=True)
+        self.assertNotEqual(manual.returncode, 0)
+        self.assertIn('diffutils', manual.stderr)
+        self.assertEqual(manual.stdout, '')
+        twice = sp.run(['bash', '-c', stub + 'bootstrap=1\n' + script + '\n' + script],
+                       capture_output=True, text=True)
+        self.assertEqual(twice.returncode, 0, twice.stderr)
+        self.assertEqual(twice.stdout.splitlines(), ['dnf install -y diffutils',
+                                                     'systemctl enable --now sshd.service',
+                                                     'systemctl enable --now sshd.service'])
 
     @unittest.skipUnless(shutil.which('bash'), 'requires bash')
     def test_reload_failure_restores_original(self):
